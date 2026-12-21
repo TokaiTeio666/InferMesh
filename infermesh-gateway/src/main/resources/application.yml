@@ -1,0 +1,97 @@
+server:
+  port: 18080
+
+spring:
+  application:
+    name: infermesh-gateway
+  main:
+    banner-mode: "off"
+  codec:
+    max-in-memory-size: 16MB
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:16380}
+      timeout: 800ms
+      connect-timeout: 500ms
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: always
+  health:
+    redis:
+      enabled: false
+  metrics:
+    tags:
+      application: infermesh-gateway
+
+infermesh:
+  instance-id: ${GATEWAY_INSTANCE_ID:gateway-1}
+  auth:
+    enabled: ${INFERMESH_AUTH_ENABLED:true}
+    admin-key: ${INFERMESH_ADMIN_KEY:infermesh-admin-key}
+    api-keys:
+      - key: ${INFERMESH_API_KEY:infermesh-local-key}
+        tenant: demo
+        rpm: 600
+      - key: infermesh-burst-key
+        tenant: burst-test
+        rpm: 20
+  redis:
+    enabled: ${INFERMESH_REDIS_ENABLED:true}
+    key-prefix: "infermesh:"
+    registry-key: "infermesh:registry:workers"
+    registry-refresh-ms: 2000
+    inflight-refresh-ms: 500
+  # Static workers are convenient for standalone development. When the control
+  # plane is running it publishes worker registrations into Redis and they are
+  # merged with this list.
+  workers: []
+  scheduler:
+    strategy: ${INFERMESH_SCHEDULER_STRATEGY:llm-aware}
+    waiting-weight: 0.35
+    running-weight: 0.25
+    kv-cache-weight: 0.25
+    ttft-weight: 0.15
+    max-kv-cache-usage: 0.95
+    ttft-target-seconds: 2.0
+    max-pick-attempts: 3
+  metrics:
+    scrape-interval-ms: 2000
+    stale-after-ms: 10000
+    scrape-timeout-ms: 1500
+  reservation:
+    enabled: true
+    default-max-concurrency: 16
+    lease-ttl-ms: 120000
+    local-fallback-enabled: true
+  proxy:
+    connect-timeout-ms: 3000
+    response-timeout-ms: 60000
+    first-token-timeout-ms: 15000
+    stream-idle-timeout-ms: 60000
+    total-timeout-ms: 300000
+    max-retries: 2
+  circuit-breaker:
+    enabled: true
+    window-size: 10
+    minimum-calls: 5
+    failure-rate-threshold: 0.5
+    slow-call-threshold-ms: 8000
+    slow-call-rate-threshold: 0.5
+    open-duration-ms: 15000
+    half-open-max-calls: 2
+  rate-limit:
+    enabled: true
+    default-rpm: 600
+    local-fallback-enabled: true
+
+logging:
+  level:
+    root: INFO
+    io.infermesh: INFO

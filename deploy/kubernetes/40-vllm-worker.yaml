@@ -1,0 +1,86 @@
+# Example real vLLM worker Deployment for clusters with NVIDIA GPU nodes and
+# the NVIDIA GPU Device Plugin / GPU Operator installed.
+#
+# After the pods are Ready, register their endpoints with the control plane:
+#   curl -X POST http://localhost:18081/admin/workers \
+#     -H "X-Admin-Key: <admin-key>" -H "Content-Type: application/json" \
+#     -d '{"id":"vllm-qwen-1","url":"http://vllm-qwen-7b.infermesh:8000",
+#          "model":"qwen-7b","modelVersion":"v1","maxConcurrency":8,"queueCapacity":8}'
+#
+# Adjust model, image tag, resources and probes for your GPU/model size.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen-7b
+  namespace: infermesh
+  labels:
+    app: infermesh-worker
+    infermesh.io/model: qwen-7b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: infermesh-worker
+      infermesh.io/model: qwen-7b
+  template:
+    metadata:
+      labels:
+        app: infermesh-worker
+        infermesh.io/model: qwen-7b
+    spec:
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--model"
+            - "Qwen/Qwen2.5-0.5B-Instruct"
+            - "--served-model-name"
+            - "qwen-7b"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8000"
+            - "--max-model-len"
+            - "2048"
+          ports:
+            - name: http
+              containerPort: 8000
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+            requests:
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 90
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          terminationGracePeriodSeconds: 120
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen-7b
+  namespace: infermesh
+spec:
+  selector:
+    app: infermesh-worker
+    infermesh.io/model: qwen-7b
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

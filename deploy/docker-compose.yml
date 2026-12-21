@@ -1,0 +1,106 @@
+# InferMesh developer stack.
+#
+# Build the jars on the host first:
+#   ./scripts/build.ps1 -SkipTests
+# Then:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Dashboard: http://localhost:18081   Gateway: http://localhost:18080
+# Admin key: infermesh-admin-key      API key: infermesh-local-key
+#
+# Note: this compose file is for local development. The control-plane container
+# bundles the mock-worker jar and spawns worker JVMs internally (local
+# orchestrator mode). In production, vLLM workers run as independent GPU pods
+# managed by Kubernetes (see deploy/kubernetes/).
+
+name: infermesh
+
+services:
+  infermesh-redis:
+    image: redis:7.2
+    command: ["redis-server", "--appendonly", "no"]
+    ports:
+      - "16380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  infermesh-postgres:
+    image: postgres:16.4
+    environment:
+      POSTGRES_USER: infermesh
+      POSTGRES_PASSWORD: infermesh
+      POSTGRES_DB: infermesh
+    ports:
+      - "15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U infermesh"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  infermesh-control-plane:
+    build:
+      context: ..
+      dockerfile: deploy/docker/control-plane.Dockerfile
+    environment:
+      CONTROL_PLANE_DB_URL: jdbc:postgresql://infermesh-postgres:5432/infermesh
+      CONTROL_PLANE_DB_USER: infermesh
+      CONTROL_PLANE_DB_PASSWORD: infermesh
+      REDIS_HOST: infermesh-redis
+      REDIS_PORT: "6379"
+      INFERMESH_ADMIN_KEY: infermesh-admin-key
+      INFERMESH_GATEWAY_URL: http://infermesh-gateway:18080
+      INFERMESH_WORKER_JAR: /app/infermesh-mock-worker.jar
+      INFERMESH_WORKER_HOST: infermesh-control-plane
+      INFERMESH_WORKER_LOG_DIR: /app/logs/workers
+      INFERMESH_AUTOSCALING_ENABLED: "true"
+    ports:
+      - "18081:18081"
+    depends_on:
+      infermesh-redis:
+        condition: service_healthy
+      infermesh-postgres:
+        condition: service_healthy
+
+  infermesh-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/docker/gateway.Dockerfile
+    environment:
+      REDIS_HOST: infermesh-redis
+      REDIS_PORT: "6379"
+      INFERMESH_ADMIN_KEY: infermesh-admin-key
+      INFERMESH_API_KEY: infermesh-local-key
+    ports:
+      - "18080:18080"
+    depends_on:
+      infermesh-redis:
+        condition: service_healthy
+      infermesh-control-plane:
+        condition: service_started
+
+  infermesh-prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "19090:9090"
+    depends_on:
+      - infermesh-gateway
+      - infermesh-control-plane
+
+  infermesh-grafana:
+    image: grafana/grafana:11.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_DEFAULT_THEME: light
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "13000:3000"
+    depends_on:
+      - infermesh-prometheus

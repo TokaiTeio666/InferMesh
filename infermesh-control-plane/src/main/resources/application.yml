@@ -1,0 +1,83 @@
+server:
+  port: 18081
+
+spring:
+  application:
+    name: infermesh-control-plane
+  main:
+    banner-mode: "off"
+  datasource:
+    url: ${CONTROL_PLANE_DB_URL:jdbc:postgresql://127.0.0.1:15432/infermesh}
+    username: ${CONTROL_PLANE_DB_USER:infermesh}
+    password: ${CONTROL_PLANE_DB_PASSWORD:infermesh}
+    driver-class-name: ${CONTROL_PLANE_DB_DRIVER:org.postgresql.Driver}
+    hikari:
+      maximum-pool-size: 5
+      connection-timeout: 3000
+  sql:
+    init:
+      mode: always
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:16380}
+      timeout: 1200ms
+      connect-timeout: 600ms
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: always
+  health:
+    redis:
+      enabled: false
+    db:
+      enabled: true
+  metrics:
+    tags:
+      application: infermesh-control-plane
+
+infermesh:
+  control-plane:
+    instance-id: ${CONTROL_PLANE_INSTANCE_ID:control-plane-1}
+    admin-key: ${INFERMESH_ADMIN_KEY:infermesh-admin-key}
+    gateway-url: ${INFERMESH_GATEWAY_URL:http://127.0.0.1:18080}
+    orchestrator:
+      mode: ${INFERMESH_ORCHESTRATOR_MODE:local}
+      worker-host: ${INFERMESH_WORKER_HOST:127.0.0.1}
+      worker-port-min: ${INFERMESH_WORKER_PORT_MIN:19001}
+      worker-port-max: ${INFERMESH_WORKER_PORT_MAX:19100}
+      worker-jar: ${INFERMESH_WORKER_JAR:./infermesh-mock-worker/target/infermesh-mock-worker-0.1.0-SNAPSHOT.jar}
+      java-executable: ""
+      log-dir: ${INFERMESH_WORKER_LOG_DIR:./logs/workers}
+      startup-timeout-ms: 60000
+      stop-timeout-ms: 5000
+      default-ttft-ms: 120
+      default-tokens-per-second: 40
+      default-max-concurrency: 8
+      default-queue-capacity: 16
+      default-kv-cache-base: 0.05
+    reconcile:
+      drain-timeout-ms: 3000
+      drain-max-wait-ms: 15000
+    autoscaling:
+      enabled: ${INFERMESH_AUTOSCALING_ENABLED:true}
+      interval-ms: ${INFERMESH_AUTOSCALING_INTERVAL_MS:3000}
+      waiting-threshold-per-worker: 5
+      kv-cache-threshold: 0.85
+      kv-cache-low-threshold: 0.25
+      scale-up-cooldown-ms: 15000
+      scale-down-cooldown-ms: 30000
+      metrics-timeout-ms: 1500
+    registry:
+      key: "infermesh:registry:workers"
+      key-prefix: "infermesh:"
+
+logging:
+  level:
+    root: INFO
+    io.infermesh: INFO

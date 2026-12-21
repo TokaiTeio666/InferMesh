@@ -1,0 +1,144 @@
+# Demo credentials: replace with a real Secret before deploying anywhere shared.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: infermesh-secrets
+  namespace: infermesh
+type: Opaque
+stringData:
+  admin-key: infermesh-admin-key
+  api-key: infermesh-local-key
+  db-password: infermesh
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: infermesh-control-plane
+  namespace: infermesh
+---
+# RBAC prepared for Kubernetes-backed model orchestration. The current control
+# plane uses the local/process orchestrator; the external mode registers
+# manually deployed vLLM workers.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: infermesh-control-plane
+  namespace: infermesh
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "endpoints", "events"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: infermesh-control-plane
+  namespace: infermesh
+subjects:
+  - kind: ServiceAccount
+    name: infermesh-control-plane
+    namespace: infermesh
+roleRef:
+  kind: Role
+  name: infermesh-control-plane
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infermesh-control-plane
+  namespace: infermesh
+  labels:
+    app: infermesh-control-plane
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: infermesh-control-plane
+  template:
+    metadata:
+      labels:
+        app: infermesh-control-plane
+    spec:
+      serviceAccountName: infermesh-control-plane
+      containers:
+        - name: control-plane
+          image: infermesh/control-plane:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 18081
+            - name: workers
+              containerPort: 19001
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CONTROL_PLANE_DB_URL
+              value: jdbc:postgresql://infermesh-postgres:5432/infermesh
+            - name: CONTROL_PLANE_DB_USER
+              value: infermesh
+            - name: CONTROL_PLANE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: db-password
+            - name: REDIS_HOST
+              value: infermesh-redis
+            - name: REDIS_PORT
+              value: "6379"
+            - name: INFERMESH_ADMIN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: admin-key
+            - name: INFERMESH_GATEWAY_URL
+              value: http://infermesh-gateway:18080
+            - name: INFERMESH_ORCHESTRATOR_MODE
+              value: local
+            - name: INFERMESH_WORKER_JAR
+              value: /app/infermesh-mock-worker.jar
+            # Reach spawned mock-worker ports through the pod IP. In external
+            # mode this is the advertised host used when registering workers.
+            - name: INFERMESH_WORKER_HOST
+              value: $(POD_IP)
+            - name: INFERMESH_WORKER_LOG_DIR
+              value: /app/logs/workers
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 18081
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 18081
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+            limits:
+              memory: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infermesh-control-plane
+  namespace: infermesh
+spec:
+  selector:
+    app: infermesh-control-plane
+  ports:
+    - name: http
+      port: 18081
+      targetPort: 18081

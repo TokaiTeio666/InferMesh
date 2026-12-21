@@ -1,0 +1,91 @@
+{
+  "timestamp": "2026-12-22T01:39:40+0800",
+  "label": "mock-3-workers-slow-ttft",
+  "model": "bench-qwen-7b",
+  "environment": "mock-worker",
+  "slow_worker_index": 2,
+  "slow_delay_ms": 800,
+  "results": [
+    {
+      "strategy": "round-robin",
+      "requests": 48,
+      "concurrency": 8,
+      "max_tokens": 32,
+      "success": 48,
+      "success_rate": 1.0,
+      "errors": {
+        "ok": 48
+      },
+      "wall_seconds": 6.19,
+      "throughput_requests_per_sec": 7.754,
+      "throughput_output_chunks_per_sec": 248.14,
+      "ttft_p50_ms": 108.67,
+      "ttft_p95_ms": 922.25,
+      "ttft_p99_ms": 925.37,
+      "ttft_avg_ms": 370.65,
+      "tpot_p50_ms": 17.12,
+      "tpot_p95_ms": 17.38,
+      "worker_distribution": {
+        "dep-f9e66071-w2": 16,
+        "dep-f9e66071-w0": 16,
+        "dep-f9e66071-w1": 16
+      },
+      "worker_load_cv": 0.0,
+      "retried_requests": 0
+    },
+    {
+      "strategy": "least-loaded",
+      "requests": 48,
+      "concurrency": 8,
+      "max_tokens": 32,
+      "success": 48,
+      "success_rate": 1.0,
+      "errors": {
+        "ok": 48
+      },
+      "wall_seconds": 5.566,
+      "throughput_requests_per_sec": 8.624,
+      "throughput_output_chunks_per_sec": 275.96,
+      "ttft_p50_ms": 108.56,
+      "ttft_p95_ms": 910.03,
+      "ttft_p99_ms": 916.6,
+      "ttft_avg_ms": 317.77,
+      "tpot_p50_ms": 17.15,
+      "tpot_p95_ms": 17.44,
+      "worker_distribution": {
+        "dep-f9e66071-w0": 17,
+        "dep-f9e66071-w1": 18,
+        "dep-f9e66071-w2": 13
+      },
+      "worker_load_cv": 0.135,
+      "retried_requests": 0
+    },
+    {
+      "strategy": "llm-aware",
+      "requests": 48,
+      "concurrency": 8,
+      "max_tokens": 32,
+      "success": 48,
+      "success_rate": 1.0,
+      "errors": {
+        "ok": 48
+      },
+      "wall_seconds": 4.948,
+      "throughput_requests_per_sec": 9.701,
+      "throughput_output_chunks_per_sec": 310.44,
+      "ttft_p50_ms": 95.3,
+      "ttft_p95_ms": 903.15,
+      "ttft_p99_ms": 909.22,
+      "ttft_avg_ms": 232.71,
+      "tpot_p50_ms": 17.1,
+      "tpot_p95_ms": 17.48,
+      "worker_distribution": {
+        "dep-f9e66071-w0": 25,
+        "dep-f9e66071-w1": 15,
+        "dep-f9e66071-w2": 8
+      },
+      "worker_load_cv": 0.436,
+      "retried_requests": 0
+    }
+  ]
+}

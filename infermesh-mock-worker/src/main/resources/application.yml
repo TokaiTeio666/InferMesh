@@ -1,0 +1,37 @@
+server:
+  port: 18001
+
+spring:
+  application:
+    name: infermesh-mock-worker
+  main:
+    banner-mode: "off"
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always
+
+infermesh:
+  worker:
+    id: mock-worker-a
+    model-name: qwen-7b
+    startup-delay-ms: 0
+    ttft-ms: 120
+    tokens-per-second: 40
+    max-concurrency: 8
+    queue-capacity: 16
+    max-queue-wait-ms: 30000
+    max-tokens-default: 64
+    max-tokens-limit: 512
+    kv-cache-base: 0.05
+    max-model-len: 8192
+
+logging:
+  level:
+    root: INFO
+    io.infermesh: INFO

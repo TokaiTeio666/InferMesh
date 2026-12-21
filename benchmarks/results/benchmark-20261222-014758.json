@@ -1,0 +1,36 @@
+{
+  "timestamp": "2026-12-22T01:47:58+0800",
+  "label": "real-vllm-2-replicas-qwen2.5-0.5b-rtx4070",
+  "model": "qwen-real",
+  "environment": "registered-worker",
+  "slow_worker_index": -1,
+  "slow_delay_ms": 0,
+  "results": [
+    {
+      "strategy": "llm-aware",
+      "requests": 16,
+      "concurrency": 4,
+      "max_tokens": 48,
+      "success": 16,
+      "success_rate": 1.0,
+      "errors": {
+        "ok": 16
+      },
+      "wall_seconds": 3.86,
+      "throughput_requests_per_sec": 4.145,
+      "throughput_output_chunks_per_sec": 198.98,
+      "ttft_p50_ms": 62.95,
+      "ttft_p95_ms": 79.3,
+      "ttft_p99_ms": 83.57,
+      "ttft_avg_ms": 62.19,
+      "tpot_p50_ms": 19.22,
+      "tpot_p95_ms": 20.62,
+      "worker_distribution": {
+        "vllm-real-1": 10,
+        "vllm-real-2": 6
+      },
+      "worker_load_cv": 0.25,
+      "retried_requests": 0
+    }
+  ]
+}

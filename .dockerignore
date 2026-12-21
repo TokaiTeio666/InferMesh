@@ -1,0 +1,16 @@
+.git
+.idea
+.vscode
+.run
+logs
+benchmarks
+docs
+scripts
+*.log
+*.tmp
+**/*.original
+**/target/classes
+**/target/test-classes
+**/target/surefire-reports
+**/target/generated-sources
+**/target/generated-test-sources

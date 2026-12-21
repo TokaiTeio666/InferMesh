@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infermesh-gateway
+  namespace: infermesh
+  labels:
+    app: infermesh-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: infermesh-gateway
+  template:
+    metadata:
+      labels:
+        app: infermesh-gateway
+    spec:
+      containers:
+        - name: gateway
+          image: infermesh/gateway:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 18080
+          env:
+            - name: REDIS_HOST
+              value: infermesh-redis
+            - name: REDIS_PORT
+              value: "6379"
+            - name: INFERMESH_ADMIN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: admin-key
+            - name: INFERMESH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: api-key
+            - name: INFERMESH_SCHEDULER_STRATEGY
+              value: llm-aware
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 18080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 18080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infermesh-gateway
+  namespace: infermesh
+spec:
+  selector:
+    app: infermesh-gateway
+  ports:
+    - name: http
+      port: 18080
+      targetPort: 18080

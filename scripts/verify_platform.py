@@ -458,6 +458,20 @@ def main():
                     "messages": [{"role": "user", "content": "recovery after interruption"}]})
         c.eq(r["status"], 200, "worker recovers for subsequent requests")
 
+        print("== 12b. Bounded admission wait when capacity is full ==")
+        def capacity_request(i):
+            return p.chat({"model": model, "stream": True, "max_tokens": 24,
+                           "messages": [{"role": "user", "content": f"capacity wait {i}"}]},
+                          stream=True, timeout=30)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            cap_results = list(ex.map(capacity_request, range(12)))
+        cap_statuses = Counter(x["status"] for x in cap_results)
+        c.ok(all(x["status"] == 200 for x in cap_results),
+             "12 concurrent requests succeed on a single maxConcurrency=8 worker via admission wait",
+             str(cap_statuses))
+        c.ok(all(x["frames"] and x["frames"][-1] == "data: [DONE]" for x in cap_results),
+             "queued streaming requests complete cleanly with [DONE]")
+
         print("== 13. Delete model cleanup ==")
         status, _, body = p.admin("DELETE", f"/admin/models/{model}")
         c.eq(status, 200, "delete model returns 200")

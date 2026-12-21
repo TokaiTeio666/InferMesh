@@ -135,6 +135,18 @@ public class InferenceProxyService {
                 })
                 .onErrorResume(error -> {
                     if (error instanceof NoAvailableWorkerException noWorker) {
+                        if (noWorker.capacityExhausted()) {
+                            long waitBudgetMs = properties.getProxy().getCapacityWaitMs();
+                            long elapsedMs = elapsedMillis(context.startedNanos());
+                            if (waitBudgetMs > 0 && elapsedMs < waitBudgetMs) {
+                                long interval = Math.max(1, properties.getProxy().getCapacityRetryIntervalMs());
+                                long delayMs = Math.min(interval, Math.max(1, waitBudgetMs - elapsedMs));
+                                recordCapacityWait();
+                                return Mono.delay(Duration.ofMillis(delayMs))
+                                        .then(Mono.defer(() -> attempt(context, excluded, attempt)));
+                            }
+                            recordCapacityWaitExhausted();
+                        }
                         recordOutcome(context, "none", "no_worker", context.streaming(), context.startedNanos());
                         return Mono.just(errorResponse(503, "service_unavailable",
                                 noWorker.getMessage(), "no_available_worker",
@@ -524,6 +536,18 @@ public class InferenceProxyService {
     private void recordStreamInterrupted(String workerId) {
         Counter.builder("infermesh_stream_interrupted_total")
                 .tag("worker", workerId)
+                .register(meterRegistry)
+                .increment();
+    }
+
+    private void recordCapacityWait() {
+        Counter.builder("infermesh_capacity_wait_total")
+                .register(meterRegistry)
+                .increment();
+    }
+
+    private void recordCapacityWaitExhausted() {
+        Counter.builder("infermesh_capacity_wait_exhausted_total")
                 .register(meterRegistry)
                 .increment();
     }

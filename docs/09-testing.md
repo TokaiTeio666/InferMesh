@@ -197,7 +197,7 @@
 - 注意缓存效应（Prefix Cache、操作系统缓存）与预热状态对结果的影响。
 - 单卡环境下 GPU 算力是硬上限，高并发主要体现排队与延迟恶化，不应期待线性吞吐提升。
 
-## 9.9 实际实验结果（2026-12-22 本机环境）
+## 9.9 首轮实验结果（2026-12-22 本机环境，优化前）
 
 > 以下为仓库中 `scripts/benchmark.py` 实际运行得到的原始结果，JSON 保存在 `benchmarks/results/`。
 > 两组实验的负载与环境不同，不能直接横向比较。
@@ -278,7 +278,7 @@ python scripts/benchmark.py --model qwen-real --strategies llm-aware `
 
 ### 9.9.3 端到端功能验证
 
-`python scripts/verify_platform.py` 对运行中的平台执行了 56 项检查，全部通过，覆盖认证、限流、
+`python scripts/verify_platform.py` 对运行中的平台执行了端到端检查并全部通过（首轮 56 项，第二轮新增 2 项容量等待检查后为 **58 项**，详见 9.10），覆盖认证、限流、
 模型注册/部署/扩容/缩容/删除、Redis 租约释放、三种调度策略、故障重试、熔断打开与过滤、
 首 Token 前故障转移、流式中断语义、期望状态对账与 Worker 自动恢复。该脚本可作为每次改动后的回归验证入口。
 
@@ -286,3 +286,129 @@ python scripts/benchmark.py --model qwen-real --strategies llm-aware `
 
 1. **多 Gateway 并发租约**：启动 `gateway-2`（端口 18082）与主网关（18080）共享 Redis，对 2 个 `maxConcurrency=8` 的 Mock Worker 同时发送 16 个并发流式请求（每个网关 8 个）。结果 16/16 成功，两个 Worker 各承接 8 个请求，结束后 Redis 中所有 `infermesh:worker:*` 租约键清空，验证了跨网关 Lua 原子预占不会超卖。
 2. **Docker Compose 核心栈**：`deploy/docker-compose.yml` 启动 Redis、PostgreSQL、控制面容器（内含 mock-worker jar，由本地编排器拉起子进程）与网关后，通过管理 API 部署 2 个副本并经网关完成流式请求与 Dashboard 代理查询，验证容器网络内的完整链路。
+
+## 9.10 第二轮：真实压测与迭代改进（2026-12-22）
+
+本轮目标是基于真实压测数据发现调度与过载处理问题，实施改进并做同条件 A/B 对比。
+
+### 9.10.1 压测方法
+
+新增 `scripts/loadtest.py`，相比首轮的 `benchmark.py` 更贴近真实客户端：
+
+- 每个虚拟用户（VU）复用一条 HTTP/1.1 keep-alive 连接（非每次新建连接）。
+- 支持一次实验跑多个并发档位（`--concurrencies 1,4,8,16,24`），每档位固定请求数。
+- 支持流式 SSE / 非流式；流式通过 `stream_options.include_usage=true` 从 vLLM 读取真实 `completion_tokens`。
+- 使用 `ignore_eos=true` 固定每个响应为 `max_tokens` 个 Token，降低输出长度波动对对比的干扰。
+- 每档位先发 2–4 个预热请求（不计入结果）；客户端采集 TTFT（发出请求→首个内容 chunk）、TPOT（首末内容 chunk 间隔 / (chunk 数-1)）、端到端延迟、状态码、错误码、重试次数（`X-InferMesh-Attempt`）与 Worker 分布。
+- A/B 基线使用独立网关口 `18082`（`gateway-baseline`）：旧权重 `0.35/0.25/0.25/0.15`、`tie-break-epsilon=0`、`capacity-wait-ms=0`；改进网关 `18080` 使用新默认配置。两者共享同一组真实 Worker 与 Redis/注册表，逐次运行并保证策略一致。
+
+真实环境：RTX 4070 Laptop 8GB，vLLM 0.35.0，`Qwen/Qwen2.5-0.5B-Instruct`，两个真实副本（`18010`/`18011`，`--gpu-memory-utilization 0.55/0.3`，`--max-model-len 2048 --enforce-eager`），在控制面注册为外部 Worker `vllm-real-1`/`vllm-real-2`（`maxConcurrency=8`，`queueCapacity=8`）。
+
+Mock 环境：3 个 `infermesh-mock-worker`（TTFT 80ms、60 tokens/s、`maxConcurrency=8`），其中第 3 个注入 `SLOW +800ms`；48 请求、8 并发、32 max_tokens。
+
+### 9.10.2 基线发现的问题
+
+| 问题 | 基线证据 | 根因 |
+| --- | --- | --- |
+| 低并发/顺序流量的 Worker 选择偏斜 | 初始基线 n=20：LLM-aware 分布 6/14（CV 0.40，`loadtest-20261222-022051.json`），Least Loaded 13/7（CV 0.30，`loadtest-20261222-022048.json`）；清理历史后 40 请求 A/B 中 Least Loaded 为 17/23（CV 0.15） | 指标为累计平均 TTFT，空闲时微小历史差异造成评分确定性偏向；同负载/同队列候选总是按 workerId 选第一个，没有轮转公平性 |
+| 过载时直接拒绝，而非短暂排队 | 2 Worker × 8 并发上限下，c=24 时基线 16/24 成功（8 个 `503 no_available_worker`）；24 VU × 96 持续突发时仅 16/96（16.7%）成功 | 网关在所有合格 Worker 的 Redis 租约满时立即抛出 `no_available_worker`；被拒绝的客户端立即重试会继续抢不到槽位 |
+| 异构 TTFT 下慢 Worker 仍被分配较多请求 | 默认权重（TTFT 0.15）在 Mock 慢 Worker 场景：LLM-aware 平均 TTFT 214.82ms，P95 898.17ms，慢 Worker 承接 7/48 | TTFT 压力权重偏低（0.15），而运行请求权重 0.25 相对更高；此外 Mock Worker 流式请求把"整请求耗时"误记为 TTFT 指标，放大了所有 Worker 的 TTFT 压力 |
+| 缺少稳定的多档位真实负载数据 | 首轮仅单档位基准 | 缺少持久连接、固定输出长度和多并发档位的压测工具 |
+
+### 9.10.3 实施的改进
+
+1. **近等分公平轮转（`SchedulerService`）**
+   - 新增配置 `infermesh.scheduler.tie-break-epsilon`（默认 `0.01`）。
+   - LLM-aware：排序后，把分数落在 `[best, best + epsilon]` 内的候选组成"近等分集合"，使用按模型的计数器轮转；明显更优的候选仍排在最前（集合大小为 1 时不轮转）。
+   - Least Loaded：对 `effectiveLoad` 与 `waitingRequests` 相同的候选轮转，顺序低并发下不再固定落到第一个 Worker。
+   - 新增 2 个单元测试：`llmAwareRotatesNearTiedWorkersForFairness`、`leastLoadedRotatesWorkersWithEqualLoadAndQueue`。
+2. **有界容量等待（`InferenceProxyService` + `NoAvailableWorkerException`）**
+   - 调度器区分 `capacityExhausted=true`（存在合格 Worker，但所有候选都达到并发租约上限）与无合格 Worker（健康/就绪/熔断/过滤）。
+   - 网关对 `capacityExhausted` 情况不立即 503，而是每 `capacity-retry-interval-ms`（默认 50ms）重新调度，直到 `capacity-wait-ms`（默认 3000ms）耗尽才返回 503；等待期间不持有租约，客户端断开会取消 `Mono.delay`。
+   - 新增指标 `infermesh_capacity_wait_total`、`infermesh_capacity_wait_exhausted_total`。
+   - `verify_platform.py` 新增 2 项检查：单 Worker（`maxConcurrency=8`）下 12 个并发流式请求全部成功且以 `[DONE]` 结束。
+3. **修正 Mock Worker 流式 TTFT 指标**
+   - `MockWorkerController` 在流式完成时登记 `ttftMs`，而不是从请求开始到流结束的总耗时；`vllm:time_to_first_token_seconds_*` 与真实 vLLM 语义一致，慢 Worker 实验的 T 压力不再被放大或混淆。
+4. **LLM-aware 默认权重调优**
+   - 默认权重由 `waiting 0.35 / running 0.25 / kv 0.25 / ttft 0.15` 调整为 `0.20 / 0.15 / 0.20 / 0.45`。
+   - 依据：慢 Worker 实验中 TTFT 权重 0.45 将慢 Worker 使用次数从 7/48 降至 1–2/48，P95 TTFT 从 ~898ms 降至 ~110ms，同时真实 vLLM 2 副本基线 A/B 未观察到吞吐/延迟回归（c16 新权重 583.29 tok/s、TTFT P95 85.49ms vs 旧权重 547.45 tok/s、92.27ms，处于同机波动范围内；`loadtest-20261222-023440.json` vs `loadtest-20261222-023354.json`）。
+5. **压测与回归工具**
+   - 新增 `scripts/loadtest.py`；`verify_platform.py` 检查总数由 56 增至 **58**；单元测试由 21 增至 **24**（common 4、gateway 16、control-plane 4）。
+
+### 9.10.4 改进效果（A/B 与最终实测）
+
+#### (1) Mock 慢 Worker 调度对比（48 请求、8 并发、32 tokens、慢 Worker +800ms）
+
+| 配置 | LLM-aware 平均 TTFT | TTFT P95 | 请求吞吐 | 慢 Worker 请求数 | 结果文件 |
+| --- | --- | --- | --- | --- | --- |
+| 默认权重（Mock TTFT 修正后） | 214.82 ms | 898.17 ms | 9.101 req/s | 7/48 | `benchmark-20261222-023008.json` |
+| 0.30 / 0.20 / 0.20 / 0.30 | 164.24 ms | 892.15 ms | 10.655 req/s | 4/48 | `benchmark-20261222-023058.json` |
+| 0.25 / 0.20 / 0.20 / 0.35 | 165.61 ms | 896.00 ms | 10.043 req/s | 4/48 | `benchmark-20261222-023148.json` |
+| 0.20 / 0.15 / 0.20 / 0.45 | 133.34 ms | 111.47 ms | 10.930 req/s | 2/48 | `benchmark-20261222-023242.json` |
+| **最终默认（新权重重跑）** | **117.53 ms** | **109.75 ms** | **10.857 req/s** | **1/48** | `benchmark-20261222-023714.json` |
+
+同轮最终默认配置下：Round Robin 平均 TTFT 370.90ms、P95 921.87ms、7.732 req/s；Least Loaded 平均 335.64ms、P95 907.66ms、7.763 req/s；LLM-aware 分布为快 Worker 24/23、慢 Worker 1（P99 529.40ms）。**LLM-aware 相对 Round Robin：平均 TTFT -68.3%，P95 -88.1%，请求吞吐 +40.4%**（Mock 合成环境，仅用于说明调度差异）。
+
+#### (2) 低并发公平性（真实 vLLM，c=1，40 请求，8 tokens）
+
+| 策略 | 基线网关（旧权重/tie=0） | 改进网关（新权重/tie=0.01） |
+| --- | --- | --- |
+| Least Loaded | 17 / 23，CV 0.15，TTFT P50 42.42ms | **20 / 20，CV 0.00**，TTFT P50 40.51ms |
+| LLM-aware | 23 / 17，CV 0.15，TTFT P50 42.70ms | 23 / 17，CV 0.15，TTFT P50 40.11ms |
+
+结果文件：`loadtest-20261222-024059/024053.json`（Least Loaded）、`024112/024105.json`（LLM-aware）。Least Loaded 在等价负载下达到完全均衡；LLM-aware 在历史 TTFT 已收敛时两网关均衡度相当（初始偏差样本 6/14 已不再复现），P50 小幅改善。
+
+#### (3) 过载容量等待（真实 vLLM 2×8=16 容量，c=24，固定 64 tokens）
+
+**短突发（24 请求）**
+
+| 指标 | 基线（capacity-wait=0） | 改进（capacity-wait=3000ms） |
+| --- | --- | --- |
+| 成功 | 16/24（66.7%） | **24/24（100%）** |
+| 错误 | 8 × `503 no_available_worker` | 0 |
+| 成功请求 TTFT P50 / P95 | 74.24ms / 75.14ms | 81.44ms / 1533.05ms（含排队等待） |
+| 成功请求端到端延迟 P50 / P95 | 1268.69ms / 1274.26ms | 1468.39ms / 2840.57ms |
+| 输出 Token 总量 / 墙钟 | 1024 / 1.278s | 1536 / 2.846s |
+
+结果文件：`loadtest-20261222-024127.json`（基线）、`loadtest-20261222-024133.json`（改进）。等待把 8 个原本立即失败的请求排入后续批次，成功率 66.7% → 100%，代价是排队请求的 TTFT 增加约 1.4s。
+
+**持续突发（24 VU × 96 请求）**
+
+| 指标 | 基线 | 改进 |
+| --- | --- | --- |
+| 成功 | 16/96（16.7%） | **82/96（85.4%）** |
+| 错误 | 80 × `503 no_available_worker` | 14 × `503 no_available_worker`（等待 3s 超时） |
+| 输出 Token 总量 | 1024 | 5248 |
+| 成功请求 TTFT P50 / P95 / P99 | 98.66ms / 105.43ms / 105.67ms | 74.63ms / 79.56ms / 2594.52ms |
+| 成功请求端到端延迟 P50 / P95 | 1266.9ms / 1276.41ms | 1397.8ms / 1585.37ms |
+| Worker 分布 | 8 / 8 | 40 / 42（CV 0.024） |
+
+结果文件：`loadtest-20261222-024145.json`（基线）、`loadtest-20261222-024154.json`（改进）。注意：这是固定 96 请求的突发负载，基线中被拒绝的 VU 会立即读取下一条请求反复失败，因此基线成功率极低；在持续到达的真实负载下，容量等待可将拒绝率显著降低，但等待超时仍需结合 `capacity-wait-ms` 与业务 SLO 调整（例如设为 5000ms 可接受更高尾延迟换取更高成功率）。
+
+#### (4) 真实 vLLM 最终多档位负载（改进后默认配置，2 副本）
+
+`requests=24/档`、`max_tokens=64`、`ignore_eos=true`、流式；结果文件 `loadtest-20261222-023814.json`。
+
+| 并发 | 成功 | 请求吞吐 | Token 吞吐 | TTFT P50 | TTFT P95 | 端到端 P50 | 端到端 P95 | TPOT P50 | Worker 分布 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 24/24 | 0.908 req/s | 58.13 tok/s | 41.75ms | 45.60ms | 1093.38ms | 1149.15ms | 17.48ms | 11 / 13 |
+| 4 | 24/24 | 2.980 req/s | 190.73 tok/s | 58.58ms | 71.80ms | 1321.98ms | 1521.35ms | 20.91ms | 12 / 12 |
+| 8 | 24/24 | 5.935 req/s | 379.82 tok/s | 69.18ms | 80.28ms | 1328.32ms | 1377.10ms | 21.16ms | 12 / 12 |
+| 16 | 24/24 | 8.664 req/s | 554.48 tok/s | 76.54ms | 82.74ms | 1380.55ms | 1388.73ms | 21.58ms | 13 / 11 |
+| 24 | 24/24 | 8.463 req/s | 541.62 tok/s | 80.97ms | 1523.97ms | 1453.08ms | 2821.83ms | 21.91ms | 14 / 10 |
+
+#### (5) 持续稳定性（真实 vLLM，c=16，240 请求，64 tokens）
+
+结果文件 `loadtest-20261222-023846.json`：
+
+- 成功 **240/240**，错误 0，重试 0，墙钟 20.381s。
+- 请求吞吐 **11.776 req/s**，Token 吞吐 **753.66 tok/s**（240×64=15360 tokens）。
+- TTFT P50 **73.82ms** / P95 **98.68ms** / P99 **106.46ms**；端到端 P50 1358.85ms / P95 1517.24ms；TPOT P50 21.28ms。
+- Worker 分布严格 **120 / 120**（CV 0.0）。
+- 网关进程工作集内存 430.8MB → 434.3MB（增长约 3.5MB，无持续膨胀）；请求结束后 Redis `infermesh:worker:*` 租约键为空，两个 Worker 熔断状态均为 `CLOSED`，`virtualInflight` 回落至 0。
+
+### 9.10.5 结论与后续
+
+- 调度公平性、过载接纳、Mock 指标语义与默认 TTFT 权重均已通过数据驱动改进，并由单元测试与端到端/压测脚本锁定。
+- 过载容量等待是一个**可配置的延迟—成功率权衡**：默认 3s 在 24 VU（超容量 50%）持续突发下将成功率从 16.7% 提升至 85.4%，但排队请求 TTFT 尾延迟显著增加；生产应按 SLO 调整 `capacity-wait-ms`，或结合有界队列/拒绝策略。
+- 真实 vLLM 两副本共享同一块 8GB GPU，c=16 时吞吐约 550–750 tok/s；多 GPU 线性扩展与 Prefix Cache 感知路由仍是后续工作。

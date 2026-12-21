@@ -266,13 +266,16 @@ public class GatewayProperties {
 
     public static class Scheduler {
         private String strategy = "llm-aware";
-        private double waitingWeight = 0.35;
-        private double runningWeight = 0.25;
-        private double kvCacheWeight = 0.25;
-        private double ttftWeight = 0.15;
+        // Tuned after Mock slow-worker + real vLLM load tests (see docs/09-testing.md):
+        // TTFT dominates so a slow replica is avoided while fast capacity is available.
+        private double waitingWeight = 0.20;
+        private double runningWeight = 0.15;
+        private double kvCacheWeight = 0.20;
+        private double ttftWeight = 0.45;
         private double maxKvCacheUsage = 0.95;
         private double ttftTargetSeconds = 2.0;
         private int maxPickAttempts = 3;
+        private double tieBreakEpsilon = 0.01;
 
         public String getStrategy() {
             return strategy;
@@ -336,6 +339,14 @@ public class GatewayProperties {
 
         public void setMaxPickAttempts(int maxPickAttempts) {
             this.maxPickAttempts = maxPickAttempts;
+        }
+
+        public double getTieBreakEpsilon() {
+            return tieBreakEpsilon;
+        }
+
+        public void setTieBreakEpsilon(double tieBreakEpsilon) {
+            this.tieBreakEpsilon = tieBreakEpsilon;
         }
     }
 
@@ -415,6 +426,8 @@ public class GatewayProperties {
         private long streamIdleTimeoutMs = 60000;
         private long totalTimeoutMs = 300000;
         private int maxRetries = 2;
+        private long capacityWaitMs = 3000;
+        private long capacityRetryIntervalMs = 50;
 
         public long getConnectTimeoutMs() {
             return connectTimeoutMs;
@@ -462,6 +475,22 @@ public class GatewayProperties {
 
         public void setMaxRetries(int maxRetries) {
             this.maxRetries = maxRetries;
+        }
+
+        public long getCapacityWaitMs() {
+            return capacityWaitMs;
+        }
+
+        public void setCapacityWaitMs(long capacityWaitMs) {
+            this.capacityWaitMs = capacityWaitMs;
+        }
+
+        public long getCapacityRetryIntervalMs() {
+            return capacityRetryIntervalMs;
+        }
+
+        public void setCapacityRetryIntervalMs(long capacityRetryIntervalMs) {
+            this.capacityRetryIntervalMs = capacityRetryIntervalMs;
         }
     }
 

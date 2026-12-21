@@ -350,7 +350,7 @@ public class MockWorkerController {
         return exchange.getResponse().writeWith(frames
                         .doOnComplete(() -> {
                             if (recorded.compareAndSet(false, true)) {
-                                state.onSuccess(System.nanoTime() - startNanos, totalInterTokenNanos, tokens.size());
+                                state.onSuccess(TimeUnit.MILLISECONDS.toNanos(ttftMs), totalInterTokenNanos, tokens.size());
                             }
                         })
                         .doOnError(err -> {
@@ -418,7 +418,7 @@ public class MockWorkerController {
         return exchange.getResponse().writeWith(frames
                         .doOnComplete(() -> {
                             if (recorded.compareAndSet(false, true)) {
-                                state.onSuccess(System.nanoTime() - startNanos, totalInterTokenNanos, tokens.size());
+                                state.onSuccess(TimeUnit.MILLISECONDS.toNanos(ttftMs), totalInterTokenNanos, tokens.size());
                             }
                         })
                         .doOnError(err -> {

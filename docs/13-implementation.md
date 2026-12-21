@@ -12,7 +12,8 @@
 | 多租户限流 | 已实现 | Redis Lua 令牌桶 + 本地降级桶；响应带 `X-RateLimit-*` |
 | 统一错误格式 | 已实现 | OpenAI 风格 `{"error": {...}}`，含 `code` / `type` |
 | Worker 注册与健康检查 | 已实现 | 控制面写 Redis registry；网关节流式读取并周期抓取 `/health`、`/metrics` |
-| Round Robin / Least Loaded / LLM-aware 调度 | 已实现 | 可在运行时通过管理接口热切换；LLM-aware 为 Filter–Score–Pick |
+| Round Robin / Least Loaded / LLM-aware 调度 | 已实现 | 可在运行时通过管理接口热切换；LLM-aware 为 Filter–Score–Pick；近等分候选轮转（`tie-break-epsilon`）保证低并发公平性；默认权重 0.20/0.15/0.20/0.45（压测调优） |
+| 过载有界准入等待 | 已实现 | 合格 Worker 租约已满时，按 50ms 重试最多 `capacity-wait-ms`（默认 3000ms）再返回 503；无合格 Worker 仍立即 503 |
 | Redis 原子并发额度预占 | 已实现 | ZSET 租约（requestId 幂等、逐请求 TTL）+ 本地 pending 计数 + 同网关选择锁；Redis 不可用时本地降级 |
 | 熔断与健康隔离 | 已实现 | 自研三态熔断器（可替换为 Resilience4j），按 Worker 维度统计失败率/慢调用率 |
 | 流式故障语义 | 已实现 | 首个 Token 前失败自动重试其他 Worker；已输出 Token 后返回 SSE `stream_interrupted` 事件，不透明重试 |
@@ -24,9 +25,9 @@
 | 自动扩缩容 | 已实现 | 控制面内置扩缩容控制器：等待队列/KV Cache 指标 + 冷却时间 + 稳定窗口 + min/max |
 | 管理后台 | 已实现 | 控制面 `/` 静态 Dashboard：模型部署、扩缩容、实时 Worker 分数、策略切换 |
 | Mock Worker | 已实现 | OpenAI 兼容 SSE、Prometheus 指标、并发/排队模拟、故障/延迟注入 |
-| 单元测试 | 21 个全部通过 | common 4、gateway 13、control-plane 4 |
-| 端到端验证脚本 | 56 项检查全部通过 | `scripts/verify_platform.py` |
-| 压测与调度对比 | 已实现并运行 | `scripts/benchmark.py`；结果见 [09 · 测试与性能实验](09-testing.md) |
+| 单元测试 | 24 个全部通过 | common 4、gateway 16、control-plane 4 |
+| 端到端验证脚本 | 58 项检查全部通过 | `scripts/verify_platform.py` |
+| 压测与调度对比 | 已实现并运行 | `scripts/benchmark.py`（单档位调度策略对比）与 `scripts/loadtest.py`（持久连接、多并发档位、固定 Token 数）；两轮实测与 A/B 见 [09 · 测试与性能实验](09-testing.md) 9.9 / 9.10 |
 | Docker Compose 开发者栈 | 已实测核心服务 | `deploy/docker-compose.yml`：Redis / PostgreSQL / 控制面（容器内运行 mock worker 进程）/ 网关已启动并完成部署与流式调用验证；Prometheus / Grafana 配置已校验并构建镜像 |
 | Kubernetes 清单 | 已提供 | `deploy/kubernetes/`：演示栈 + 真实 vLLM GPU Worker 模板 |
 | Fabric8 Kubernetes 原生编排 | 规划中 | 当前控制面使用本地进程编排 + 外部 Worker 注册；RBAC / Manifest 已就绪 |
@@ -170,12 +171,14 @@ python .\scripts\verify_platform.py
 9. Worker 返回 500 时的自动重试 + 熔断打开 + Filter 隔离 + 手动恢复
 10. 首 Token 前失败的透明故障转移（Attempt=2）
 11. 流式已输出 Token 后的中断语义（`stream_interrupted` SSE 错误事件，不发送 `[DONE]`）
-12. 删除模型后的注册表、Worker、网关视图清理
+12. 单 Worker（`maxConcurrency=8`）下 12 个并发流式请求通过有界准入等待全部成功并以 `[DONE]` 结束
+13. 删除模型后的注册表、Worker、网关视图清理
 
 额外实测：
 
 - **多 Gateway 共享 Redis 租约**：另行启动第二个网关实例（端口 18082，`infermesh.instance-id=gateway-2`），对 2 个 Mock Worker（每个 `maxConcurrency=8`）同时经 18080 / 18082 发送 16 个并发流式请求，结果 16/16 成功，两个网关各成功 8 个，Worker 分布恰好 8/8，请求结束后 Redis 中 `infermesh:worker:*` 租约键全部清空。说明 Lua 原子预占在多个网关副本之间仍能防止超卖。
 - **Docker Compose 栈**：`docker compose -f deploy/docker-compose.yml up -d --build` 启动核心服务后，通过控制面 API 注册并部署 2 个 Mock Worker，经网关完成流式调用与 `/admin/gateway/workers` 代理查询，验证了容器网络下控制面容器内编排的 Worker 端口可达。
+- **真实 vLLM 压测与稳定性**：两真实副本（同一 8GB GPU）以固定 64 Token 输出压测，c=16 稳定状态下 240 请求全部成功、753.66 tok/s、TTFT P95 98.68ms、Worker 分布 120/120；c=24 超容量短突发经有界等待成功率由 16/24 提升到 24/24；详见 [09 · 测试与性能实验](09-testing.md) 9.10。
 
 ## 13.5 接入真实 vLLM
 
@@ -212,6 +215,8 @@ Mock Worker 使用同一套调度逻辑。实测中还启动了第二个真实 v
 | KEDA Prometheus Scaler | 内置 `Autoscaler`（周期评估等待队列与 KV Cache，冷却/滞回控制） | 先自研以验证控制逻辑；KEDA 集成留作生产化演进 |
 | 指标先经 Prometheus | 调度器直接周期抓取各 Worker `/metrics`（已暴露 Actuator Prometheus + Compose Prometheus） | 去掉请求路径对监控系统的依赖；同时保留 Prometheus 作为外部观测与告警数据源 |
 | 设计中的 `maxConcurrency` 仅表示并发上限 | 网关预占上限；LLM-aware 的 `R` 压力取 `max(running, virtualInflight)`；同网关选择锁 + pending 计数 | 解决多个同网关请求在 Redis 往返期间同时选到"看起来空闲"的同一 Worker 的竞争问题 |
+| 设计初始权重 0.35/0.25/0.25/0.15 | 默认权重 0.20/0.15/0.20/0.45；近等分候选轮转 `tie-break-epsilon=0.01` | 第二轮压测显示提高 TTFT 权重可避开慢副本，近等分轮转改善低并发公平性，见 9.10 |
+| 过载立即返回 503 | 合格 Worker 租约已满时最多等待 `capacity-wait-ms=3000` 再返回 503 | 24 VU 突发压测中成功率从 16.7% 提升到 85.4%，以尾延迟增加换取接纳率；可配置权衡 |
 
 ## 13.7 已知限制与下一步
 
@@ -220,7 +225,7 @@ Mock Worker 使用同一套调度逻辑。实测中还启动了第二个真实 v
 3. **多副本网关的调度竞争**：单网关已用选择锁 + pending 计数消除扎堆；多网关仍可能在 Redis 往返窗口内同时选中同一 Worker，依赖 Lua 回退重选，后续可增加共享虚拟负载快照或随机化 tie-break。
 4. **流式总时长超时**：当前强制首 Token 超时与流空闲超时；总请求超时对非流式生效，对长流式请求未强制截断。
 5. **阶段六进阶能力**：Prefix Cache-aware Routing、多租户公平队列、模型灰度、P/D 分离尚未实现。
-6. **Gateway 自身限流/排队**：目前超额请求直接 429 / 503；可选有界等待队列尚未实现。
+6. **Gateway 过载排队**：已实现固定等待预算的容量等待；更复杂的优先级队列、按租户背压与队列长度控制尚未实现，`capacity-wait-ms` 需按 SLO 调整。
 7. **认证与密钥管理**：API Key 与 Admin Key 为配置文件明文默认值；生产应接入密钥管理、动态租户表与 Scope 控制。
 
 相关实测数据见 [09 · 测试与性能实验](09-testing.md)。

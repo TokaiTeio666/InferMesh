@@ -101,6 +101,8 @@ data: [DONE]
 | `Cache-Control: no-cache` | 仅流式响应 |
 | `X-Accel-Buffering: no` | 仅流式响应，提示反向代理关闭缓冲 |
 
+**过载排队行为**：当模型存在合格 Worker 但所有候选的并发租约都已满时，网关默认不立即拒绝，而是按 `capacity-retry-interval-ms`（50ms）重新调度，最多等待 `capacity-wait-ms`（3000ms）；等待期间不持有租约，超时后才返回 `503 no_available_worker`。没有合格 Worker（全部不健康、下线、被过滤）时仍立即返回 503。可通过配置 `infermesh.proxy.capacity-wait-ms=0` 关闭等待。
+
 **流式中断语义**：如果上游在已经输出 Token 后失败，网关**不会**透明切换到其他 Worker，而是在已输出的帧之后追加：
 
 ```text
@@ -128,7 +130,7 @@ curl -N http://localhost:18080/v1/chat/completions \
 | 404 | `model_not_found` | `model` 不在 Worker Registry 中 |
 | 429 | `rate_limit_exceeded` | 超出当前租户的令牌桶额度 |
 | 502 | `upstream_error` / `upstream_unreachable` | Worker 返回 5xx/429/408 或无法连接，且重试耗尽 |
-| 503 | `no_available_worker` / `no_workers` / `circuit_open` | 无合格 Worker、尚未注册任何 Worker、或候选均被熔断 |
+| 503 | `no_available_worker` / `no_workers` / `circuit_open` | 无合格 Worker、尚未注册任何 Worker、候选均被熔断，或合格 Worker 的并发租约等待 `proxy.capacity-wait-ms` 后仍满 |
 | 504 | `upstream_timeout` / `first_token_timeout` | 连接/首 Token 超时且重试耗尽 |
 
 ### `POST /v1/completions`
@@ -237,7 +239,7 @@ OpenAI Completions 兼容入口，转发到 Worker 的 `/v1/completions`。认�
 {
   "strategy": "llm-aware",
   "availableStrategies": ["round-robin", "least-loaded", "llm-aware"],
-  "weights": {"waiting": 0.35, "running": 0.25, "kvCache": 0.25, "ttft": 0.15},
+  "weights": {"waiting": 0.20, "running": 0.15, "kvCache": 0.20, "ttft": 0.45},
   "maxKvCacheUsage": 0.95,
   "ttftTargetSeconds": 2.0,
   "maxPickAttempts": 3,

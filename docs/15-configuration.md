@@ -107,13 +107,14 @@ infermesh:
 | 属性 | 默认值 | 环境变量 | 说明 |
 | --- | --- | --- | --- |
 | `infermesh.scheduler.strategy` | `llm-aware` | `INFERMESH_SCHEDULER_STRATEGY` | `round-robin` / `least-loaded` / `llm-aware`；运行时可热切换 |
-| `infermesh.scheduler.waiting-weight` | `0.35` | — | 等待队列压力权重 `Q` |
-| `infermesh.scheduler.running-weight` | `0.25` | — | 运行/虚拟并发压力权重 `R` |
-| `infermesh.scheduler.kv-cache-weight` | `0.25` | — | KV Cache 压力权重 `K` |
-| `infermesh.scheduler.ttft-weight` | `0.15` | — | TTFT 压力权重 `T` |
+| `infermesh.scheduler.waiting-weight` | `0.20` | — | 等待队列压力权重 `Q`（第二轮压测后由 0.35 调整） |
+| `infermesh.scheduler.running-weight` | `0.15` | — | 运行/虚拟并发压力权重 `R`（由 0.25 调整） |
+| `infermesh.scheduler.kv-cache-weight` | `0.20` | — | KV Cache 压力权重 `K`（由 0.25 调整） |
+| `infermesh.scheduler.ttft-weight` | `0.45` | — | TTFT 压力权重 `T`（由 0.15 调整，提高慢副本规避能力） |
 | `infermesh.scheduler.max-kv-cache-usage` | `0.95` | — | LLM-aware 过滤阈值；超过则 `FILTERED_KV_SATURATED` |
 | `infermesh.scheduler.ttft-target-seconds` | `2.0` | — | 归一化 `T = min(1, avgTtft / target)` 的目标值 |
 | `infermesh.scheduler.max-pick-attempts` | `3` | — | 预占冲突时最多尝试的候选 Worker 数 |
+| `infermesh.scheduler.tie-break-epsilon` | `0.01` | `INFERMESH_SCHEDULER_TIE_EPSILON` | LLM-aware 近等分候选轮转阈值；`0` 关闭近等分轮转 |
 
 ### 指标采集
 
@@ -142,6 +143,8 @@ infermesh:
 | `infermesh.proxy.stream-idle-timeout-ms` | `60000` | 流式首帧后的帧间空闲超时 |
 | `infermesh.proxy.total-timeout-ms` | `300000` | 非流式总超时 / 建立流式前的总超时 |
 | `infermesh.proxy.max-retries` | `2` | 失败后的最大重试次数（总尝试数 = 1 + max-retries）；仅限首 Token 前失败 |
+| `infermesh.proxy.capacity-wait-ms` | `3000` | 合格 Worker 的并发租约已满时，最多等待槽位的时长；`0` 表示立即返回 503 |
+| `infermesh.proxy.capacity-retry-interval-ms` | `50` | 容量等待期间重新调度的间隔 |
 
 ### 熔断器
 

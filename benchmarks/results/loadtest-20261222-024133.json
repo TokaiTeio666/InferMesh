@@ -1,0 +1,89 @@
+{
+  "timestamp": "2026-12-22T02:41:33+0800",
+  "label": "v3-capacity-improved",
+  "notes": "new weights; tie-eps=0.01; capacity-wait=3000",
+  "model": "qwen-real",
+  "gateway": "http://127.0.0.1:18080",
+  "stream": true,
+  "include_usage": true,
+  "ignore_eos": true,
+  "max_tokens": 64,
+  "requests_per_level": 24,
+  "concurrencies": [
+    16,
+    24
+  ],
+  "strategy": "llm-aware",
+  "scheduler_after": "llm-aware",
+  "worker_count": 3,
+  "levels": [
+    {
+      "concurrency": 16,
+      "requests": 24,
+      "success": 24,
+      "success_rate": 1.0,
+      "statuses": {
+        "200": 24
+      },
+      "errors": {},
+      "wall_seconds": 2.552,
+      "request_throughput": 9.403,
+      "token_throughput": 601.77,
+      "output_tokens_total": 1536,
+      "usage_tokens_total": 1536,
+      "ttft_ms_p50": 69.12,
+      "ttft_ms_p95": 72.17,
+      "ttft_ms_p99": 72.6,
+      "ttft_ms_avg": 65.57,
+      "latency_ms_p50": 1329.66,
+      "latency_ms_p95": 1352.52,
+      "latency_ms_p99": 1352.7,
+      "latency_ms_avg": 1300.55,
+      "tpot_ms_p50": 20.29,
+      "tpot_ms_p95": 21.28,
+      "worker_distribution": {
+        "vllm-real-2": 16,
+        "vllm-real-1": 8
+      },
+      "worker_load_cv": 0.3333,
+      "attempts": {
+        "1": 24
+      },
+      "retried_requests": 0
+    },
+    {
+      "concurrency": 24,
+      "requests": 24,
+      "success": 24,
+      "success_rate": 1.0,
+      "statuses": {
+        "200": 24
+      },
+      "errors": {},
+      "wall_seconds": 2.846,
+      "request_throughput": 8.434,
+      "token_throughput": 539.75,
+      "output_tokens_total": 1536,
+      "usage_tokens_total": 1536,
+      "ttft_ms_p50": 81.44,
+      "ttft_ms_p95": 1533.05,
+      "ttft_ms_p99": 1533.72,
+      "ttft_ms_avg": 561.42,
+      "latency_ms_p50": 1468.39,
+      "latency_ms_p95": 2840.57,
+      "latency_ms_p99": 2840.64,
+      "latency_ms_avg": 1915.84,
+      "tpot_ms_p50": 22.28,
+      "tpot_ms_p95": 23.51,
+      "worker_distribution": {
+        "vllm-real-2": 12,
+        "vllm-real-1": 12
+      },
+      "worker_load_cv": 0.0,
+      "attempts": {
+        "1": 24
+      },
+      "retried_requests": 0
+    }
+  ]
+}

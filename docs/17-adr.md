@@ -119,7 +119,7 @@
 
 **结果**：
 
-- 56 项端到端检查可在无 GPU 环境稳定运行；调度对比实验可复现。
+- 58 项端到端检查可在无 GPU 环境稳定运行；调度对比实验可复现。
 - Mock 指标与真实 vLLM 行为存在差异（如 KV 使用率模型、Token 分块方式）；实验结论必须区分 Mock 与真实 GPU 环境。
 - 安全性注意：`/internal/fault` 不应暴露在生产网络。
 
@@ -148,3 +148,25 @@
 
 - 已实测一块 8GB GPU 上两个真实 vLLM 副本通过网关调度；外部 Worker 也适用于 K8s Service 端点（通过 K8s 清单手工部署 vLLM 后注册）。
 - 尚未有自动发现/同步 K8s Service 与 Pod 生命周期；后续 `KubernetesOrchestrator` 可在此接口之上演进。
+
+## ADR-012：压测驱动的调度公平性、过载准入与默认权重调整
+
+**背景**：第二轮真实负载压测（`scripts/loadtest.py`，真实 vLLM 两副本 + Mock 慢 Worker，详见 [09 · 测试与性能实验](09-testing.md) 9.10）暴露了三个问题：
+
+1. 顺序低并发下，累计平均 TTFT 的微小历史差异与确定性排序会导致流量偏向一个 Worker；Least Loaded 在同负载/同队列时也固定选第一个。
+2. 所有合格 Worker 租约已满时，网关立即返回 503；24 VU（超出 2×8 容量 50%）突发下仅 16/96 成功。
+3. 默认权重下 TTFT 权重仅 0.15，Mock 慢 Worker 仍承接 7/48 请求，P95 约 898ms；同时 Mock Worker 流式请求错误地把整请求耗时记入 TTFT 指标。
+
+**决策**：
+
+- **近等分轮转**：LLM-aware 对分数落在 `[best, best + tie-break-epsilon]`（默认 0.01）内的候选按模型轮转；Least Loaded 对相同 `effectiveLoad`/`waitingRequests` 的候选轮转；明显差异仍优先。
+- **有界容量等待**：调度器通过 `NoAvailableWorkerException.capacityExhausted` 区分"无合格 Worker"与"容量已满"；代理对后者每 50ms 重试调度，最多 `capacity-wait-ms=3000` 再返回 503，并通过 `infermesh_capacity_wait_total` / `_exhausted_total` 观测。
+- **默认权重调整**：LLM-aware 默认权重改为 `waiting 0.20 / running 0.15 / kv 0.20 / ttft 0.45`。
+- **Mock 指标修正**：流式响应完成时登记配置的 `ttftMs`，与真实 vLLM 的 TTFT 直方图语义一致。
+
+**结果与权衡**：
+
+- Mock 慢 Worker 实验：LLM-aware 平均 TTFT 214.82ms → 117.53ms，P95 898.17ms → 109.75ms，慢 Worker 请求 7/48 → 1/48；Round Robin 仍为 P95 ~922ms。
+- 真实 vLLM 顺序 40 请求：Least Loaded 分布 17/23（CV 0.15）→ 20/20（CV 0.00）；LLM-aware 在历史均衡时保持 23/17（CV 0.15），初始 6/14 的粘性偏差不再复现；P50 TTFT 约 42.7ms → 40.1ms。
+- 真实 vLLM c=24：短突发成功 16/24 → 24/24；持续 24 VU × 96 成功 16/96 → 82/96；代价是排队请求 TTFT 尾延迟显著增加（P99 约 2.6s），因此保留配置项供按 SLO 权衡；真实 vLLM A/B 新权重的 c=16 吞吐/延迟未出现回归（583 tok/s vs 547 tok/s，TTFT P95 85.49ms vs 92.27ms，处于同机波动范围）。
+- 后续可演进：基于 delta 的历史 TTFT/EWMA 而非累计平均、带优先级的请求队列、按租户背压。

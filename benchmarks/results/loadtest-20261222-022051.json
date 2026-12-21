@@ -1,0 +1,53 @@
+{
+  "timestamp": "2026-12-22T02:20:51+0800",
+  "label": "baseline-fairness-llm-aware",
+  "notes": "",
+  "model": "qwen-real",
+  "gateway": "http://127.0.0.1:18080",
+  "stream": true,
+  "include_usage": false,
+  "max_tokens": 8,
+  "requests_per_level": 20,
+  "concurrencies": [
+    1
+  ],
+  "strategy": "llm-aware",
+  "scheduler_after": "llm-aware",
+  "worker_count": 3,
+  "levels": [
+    {
+      "concurrency": 1,
+      "requests": 20,
+      "success": 20,
+      "success_rate": 1.0,
+      "statuses": {
+        "200": 20
+      },
+      "errors": {},
+      "wall_seconds": 2.9,
+      "request_throughput": 6.896,
+      "token_throughput": 55.17,
+      "output_tokens_total": 160,
+      "usage_tokens_total": null,
+      "ttft_ms_p50": 40.42,
+      "ttft_ms_p95": 45.56,
+      "ttft_ms_p99": 64.87,
+      "ttft_ms_avg": 42.16,
+      "latency_ms_p50": 142.57,
+      "latency_ms_p95": 159.89,
+      "latency_ms_p99": 167.06,
+      "latency_ms_avg": 144.95,
+      "tpot_ms_p50": 14.46,
+      "tpot_ms_p95": 15.83,
+      "worker_distribution": {
+        "vllm-real-1": 6,
+        "vllm-real-2": 14
+      },
+      "worker_load_cv": 0.4,
+      "attempts": {
+        "1": 20
+      },
+      "retried_requests": 0
+    }
+  ]
+}

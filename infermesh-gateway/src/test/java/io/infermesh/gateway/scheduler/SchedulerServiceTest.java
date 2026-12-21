@@ -80,8 +80,9 @@ class SchedulerServiceTest {
 
         CandidateEvaluation evalA = scheduler.evaluate("qwen-7b").stream()
                 .filter(e -> e.worker().id().equals("worker-a")).findFirst().orElseThrow();
-        // Q=12/16=0.75, R=8/8=1.0, K=0.90, T=min(1,2/2)=1.0 -> .35*.75+.25*1+.25*.9+.15*1 = 0.8875
-        assertEquals(0.8875, evalA.score().score(), 0.0001);
+        // Q=12/16=0.75, R=8/8=1.0, K=0.90, T=min(1,2/2)=1.0
+        // default weights: .20*.75 + .15*1 + .20*.9 + .45*1 = 0.93
+        assertEquals(0.93, evalA.score().score(), 0.0001);
         verify(reservations).reserve(eq("worker-b"), eq("req-1"), eq(8));
     }
 
@@ -172,5 +173,46 @@ class SchedulerServiceTest {
         NoAvailableWorkerException error = assertThrows(NoAvailableWorkerException.class,
                 () -> scheduler.schedule("missing-model", "req-1", Set.of()).block());
         assertTrue(error.getMessage().contains("no workers registered"));
+        assertFalse(error.capacityExhausted());
+    }
+
+    @Test
+    void llmAwareRotatesNearTiedWorkersForFairness() {
+        snapshots(
+                new WorkerMetricsSnapshot(0, 0, 0.05, 0.100, 0.02, true, now),
+                new WorkerMetricsSnapshot(0, 0, 0.05, 0.101, 0.02, true, now));
+        SchedulingDecision first = scheduler.schedule("qwen-7b", "r1", Set.of()).block();
+        SchedulingDecision second = scheduler.schedule("qwen-7b", "r2", Set.of()).block();
+        assertEquals("worker-a", first.worker().id());
+        assertEquals("worker-b", second.worker().id());
+    }
+
+    @Test
+    void leastLoadedRotatesWorkersWithEqualLoadAndQueue() {
+        snapshots(
+                new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now),
+                new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now));
+        scheduler.setStrategy(SchedulingStrategy.LEAST_LOADED);
+        SchedulingDecision first = scheduler.schedule("qwen-7b", "r1", Set.of()).block();
+        SchedulingDecision second = scheduler.schedule("qwen-7b", "r2", Set.of()).block();
+        assertEquals("worker-a", first.worker().id());
+        assertEquals("worker-b", second.worker().id());
+    }
+
+    @Test
+    void capacityExhaustionIsReportedSeparatelyFromNoEligibleWorker() {
+        snapshots(
+                new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now),
+                new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now));
+        when(reservations.reserve(anyString(), anyString(), anyInt())).thenReturn(Mono.just(false));
+        NoAvailableWorkerException error = assertThrows(NoAvailableWorkerException.class,
+                () -> scheduler.schedule("qwen-7b", "req-1", Set.of()).block());
+        assertTrue(error.capacityExhausted());
+
+        when(metrics.snapshot("worker-a")).thenReturn(Optional.of(WorkerMetricsSnapshot.unavailable(now)));
+        when(metrics.snapshot("worker-b")).thenReturn(Optional.of(WorkerMetricsSnapshot.unavailable(now)));
+        NoAvailableWorkerException filtered = assertThrows(NoAvailableWorkerException.class,
+                () -> scheduler.schedule("qwen-7b", "req-2", Set.of()).block());
+        assertFalse(filtered.capacityExhausted());
     }
 }

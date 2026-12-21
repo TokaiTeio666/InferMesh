@@ -181,8 +181,12 @@ Worker D：宕机           -> 过滤
 设计一个加权负载评分算法：
 
 ```text
-Score_i = 0.35 * Q_i + 0.25 * R_i + 0.25 * K_i + 0.15 * T_i
+Score_i = 0.20 * Q_i + 0.15 * R_i + 0.20 * K_i + 0.45 * T_i
 ```
+
+> 这是第二轮压测后调整的默认权重。初始设计权重为 `0.35 / 0.25 / 0.25 / 0.15`；压测发现
+> 异构 TTFT 场景下慢副本规避不足，调优后 Mock 慢副本实验平均 TTFT 从 214.82ms 降至 117.53ms、
+> P95 从 898.17ms 降至 109.75ms（详见 [09 · 测试与性能实验](09-testing.md) 9.10）。
 
 | 符号 | 含义 |
 | --- | --- |
@@ -212,7 +216,7 @@ Worker C: 0.91
 
 选择 Worker A。
 
-> **权重说明**：0.35、0.25、0.25、0.15 是我们设计的初始参数，并不是行业统一标准。后续必须通过压测与实验调整，并记录每次调整的依据与效果。
+> **权重说明**：当前默认值 0.20 / 0.15 / 0.20 / 0.45 是经过本机 Mock 慢副本实验与真实 vLLM 负载对比后确定的初始生产值，并不是行业统一标准。后续必须继续通过压测与实验调整，并记录每次调整的依据与效果（实验见 [09 · 测试与性能实验](09-testing.md) 9.10）。
 
 #### 第三步：Pick，选取最优节点
 
@@ -454,10 +458,11 @@ infermesh:
   scheduler:
     strategy: llm-aware          # round-robin | least-loaded | llm-aware
     weights:
-      waiting: 0.35
-      running: 0.25
-      kv-cache: 0.25
-      ttft: 0.15
+      waiting: 0.20
+      running: 0.15
+      kv-cache: 0.20
+      ttft: 0.45
+    tie-break-epsilon: 0.01      # LLM-aware 近等分候选轮转阈值
     filter:
       max-kv-cache-usage: 0.95   # 超过该值视为 KV Cache 饱和（示例）
       min-kv-cache-headroom: 0.05
@@ -471,6 +476,8 @@ infermesh:
       ttl: 120s
       max-pick-retries: 2
       redis-failure-policy: local-fallback  # local-fallback | fail-closed
+    capacity-wait-ms: 3000      # 合格 Worker 租约已满时的最大等待时长
+    capacity-retry-interval-ms: 50
     timeouts:
       first-token: 30s
       idle-stream: 60s
@@ -534,5 +541,7 @@ infermesh:
 - **并发额度**：实际采用 Redis ZSET 租约（键 `infermesh:worker:{workerId}:leases`，成员为 `requestId`、分值为过期时间戳），Lua 脚本原子执行"清理过期租约 → 检查上限 → 插入新租约"；释放使用 `ZREM`，天然幂等。计数器 + TTL 的设计仅作为简化备选保留在文档中。
 - **同网关竞争**：除 Redis 原子性外，网关在评估与发起预占的短临界区加了选择锁，并维护 `pendingReservations` 计数，`inflight = max(localLeases + pending, sharedRedisInflight)`；实测 10 并发请求可稳定分散到 2 个 Worker（6/6 或 5/5），不再扎堆。
 - **负载压力定义**：`R_i = min(1, max(runningRequests, virtualInflight) / maxConcurrency)`，即用实时虚拟并发兜底指标抓取间隔内的滞后；`Q_i`、`K_i`、`T_i` 分别为等待队列、KV Cache 使用率、TTFT 相对目标值的归一化压力。
+- **公平性与过载**：LLM-aware 对分数落在 `[best, best + tie-break-epsilon]` 的候选进行按模型轮转；Least Loaded 对相同 `effectiveLoad` + `waitingRequests` 的候选轮转。当候选存在但租约已满时，代理层按 `capacity-retry-interval-ms` 重试调度最多 `capacity-wait-ms`（默认 3s），超时才返回 503。
 - **熔断**：Filter 阶段调用 `WorkerCircuitBreakerService.isBlocked()`；实际执行前通过 `allowRequest()` 获取 HALF_OPEN 探测名额；当前为自研实现而非 Resilience4j。
-- **实测**：单元测试覆盖过滤、评分、策略、预占冲突重试、熔断三态；端到端脚本验证了三种策略与故障转移，压测结果见 [09 · 测试与性能实验](09-testing.md)。
+- **Mock 指标**：Mock Worker 流式完成后按配置的首 Token 延迟登记 `vllm:time_to_first_token_seconds_*`（不再误记整请求耗时），与真实 vLLM 语义一致。
+- **实测**：单元测试覆盖过滤、评分、策略、预占冲突重试、近等分轮转、容量耗尽区分与熔断三态；端到端脚本验证了三种策略、容量等待与故障转移，两轮压测与 A/B 结果见 [09 · 测试与性能实验](09-testing.md) 9.9 / 9.10。

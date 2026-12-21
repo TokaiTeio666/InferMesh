@@ -6,7 +6,8 @@
 
 - 一个真实可启动的分布式推理平台：`infermesh-gateway` + `infermesh-control-plane` + `infermesh-mock-worker`（开发/测试）+ 真实 vLLM Worker。
 - 已在 RTX 4070 Laptop 8GB 上用 **vLLM 0.35.0 + Qwen2.5-0.5B-Instruct** 验证真实流式推理通过网关调度。
-- 单元测试 21 项全部通过；端到端验证脚本 **56 项检查全部通过**。
+- 单元测试 **24 项**全部通过；端到端验证脚本 **58 项检查全部通过**。
+- 经过两轮真实压测迭代：加入近等分公平轮转、过载有界容量等待、Mock TTFT 指标修正与 LLM-aware 权重调优。
 - 内置管理 Dashboard、Redis 原子预占、LLM-aware 调度、故障转移、熔断、优雅下线与自动扩缩容。
 
 ## 快速开始
@@ -23,8 +24,12 @@
 # 3. 注册模型、部署 2 个副本并发起真实流式调用
 .\scripts\demo.ps1
 
-# 4. 完整端到端验证（56 项检查）
+# 4. 完整端到端验证（58 项检查）
 python .\scripts\verify_platform.py
+
+# 5. 多并发档位真实压测（持久连接、固定 Token 数、支持流式/非流式）
+python .\scripts\loadtest.py --model qwen-real --concurrencies 1,4,8,16,24 `
+  --requests 24 --max-tokens 64 --include-usage --ignore-eos --label my-loadtest
 ```
 
 启动后：
@@ -68,7 +73,8 @@ Compose 包含 Redis、PostgreSQL、控制面（容器内使用本地编排器�
 | --- | --- | --- |
 | OpenAI 兼容网关 | ✅ | `/v1/chat/completions`、`/v1/completions`、`/v1/models`；WebFlux 非阻塞 SSE 透传 |
 | 认证与多租户限流 | ✅ | API Key / Admin Key；Redis Lua 令牌桶 + 本地降级 |
-| 多实例负载均衡 | ✅ | Round Robin、Least Loaded、LLM-aware（Filter–Score–Pick），可运行时热切换 |
+| 多实例负载均衡 | ✅ | Round Robin、Least Loaded、LLM-aware（Filter–Score–Pick），可运行时热切换；近等分候选轮转保证公平性 |
+| 过载准入控制 | ✅ | 合格 Worker 租约已满时最多等待 `capacity-wait-ms`（默认 3s）再返回 503，避免突发即拒绝 |
 | LLM 感知指标 | ✅ | 直接抓取 vLLM/mock 的 `/metrics`：运行/等待请求、KV Cache、TTFT、TPOT |
 | Redis 原子并发预占 | ✅ | ZSET 租约 + requestId 幂等 + 逐请求 TTL + pending 计数 + 同网关选择锁 |
 | 熔断与健康隔离 | ✅ | CLOSED / OPEN / HALF_OPEN；按失败率与慢调用率统计 |
@@ -110,34 +116,38 @@ flowchart LR
 - **状态可恢复**：模型与部署元数据在 PostgreSQL；Worker 注册表、限流桶与并发租约在 Redis。
 - **实验数据真实**：不预设性能数字；压测结果与复现命令见 [测试与性能实验](docs/09-testing.md)。
 
-## 实测结果摘要（2026-12-22，本机）
+## 实测结果摘要（2026-12-22，本机，含第二轮迭代）
+
+完整方法、A/B 对比与 JSON 路径见 [09 · 测试与性能实验](docs/09-testing.md) 9.10 节。
 
 ### 调度策略对比（Mock Worker，3 副本，其中 1 个注入 SLOW +800ms）
 
-`requests=48, concurrency=8, max_tokens=32`，JSON 结果：`benchmarks/results/benchmark-20261222-013940.json`。
+`requests=48, concurrency=8, max_tokens=32`，最终默认配置（权重 0.20/0.15/0.20/0.45，近等分轮转）：结果文件 `benchmarks/results/benchmark-20261222-023714.json`。
 
 | 策略 | 成功 | TTFT 平均 | TTFT P50 | TTFT P95 | 请求吞吐 | Worker 分布 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Round Robin | 48/48 | 370.65 ms | 108.67 ms | 922.25 ms | 7.754 req/s | 16 / 16 / 16 |
-| Least Loaded | 48/48 | 317.77 ms | 108.56 ms | 910.03 ms | 8.624 req/s | 17 / 18 / 13 |
-| **LLM-aware** | **48/48** | **232.71 ms** | **95.30 ms** | 903.15 ms | **9.701 req/s** | 25 / 15 / 8 |
+| Round Robin | 48/48 | 370.90 ms | 108.85 ms | 921.87 ms | 7.732 req/s | 16 / 16 / 16 |
+| Least Loaded | 48/48 | 335.64 ms | 108.82 ms | 907.66 ms | 7.763 req/s | 20 / 14 / 14 |
+| **LLM-aware** | **48/48** | **117.53 ms** | **107.01 ms** | **109.75 ms** | **10.857 req/s** | 24 / 23 / 1（慢） |
 
-在该合成慢实例负载下，LLM-aware 相比轮询平均 TTFT 降低约 **37%**，请求吞吐提升约 **25%**（Mock 环境数据，不代表真实 GPU 性能）。
+- 与调优前的默认配置（LLM-aware 平均 214.82ms / P95 898.17ms）相比，平均 TTFT **-45.3%**、P95 **-87.8%**；与 Round Robin 相比平均 TTFT **-68.3%**、P95 **-88.1%**、吞吐 **+40.4%**。
+- 公平性 A/B（真实 vLLM，顺序 40 请求）：Least Loaded 分布由 17/23（CV 0.15）改善为 20/20（CV 0.00）。
+- （Mock 合成环境数据，不代表真实 GPU 性能。）
 
-### 真实 vLLM 单 Worker 推理
+### 真实 vLLM 两副本推理与稳定性
 
-vLLM 0.35.0 + Qwen2.5-0.5B-Instruct，RTX 4070 Laptop 8GB，`requests=16, concurrency=4, max_tokens=48`，
-JSON 结果：`benchmarks/results/benchmark-20261222-014024.json`。
+vLLM 0.35.0 + Qwen2.5-0.5B-Instruct，RTX 4070 Laptop 8GB，两个真实副本（`18010`/`18011`），固定输出 64 Token（`ignore_eos=true`），每档 24 请求：
 
-| 指标 | 实测值 |
-| --- | --- |
-| 成功率 | 16/16 |
-| TTFT P50 / P95 / P99 | 66.37 / 83.76 / 87.03 ms |
-| TPOT P50 / P95 | 19.03 / 19.99 ms |
-| 请求吞吐 | 4.099 req/s |
-| 输出块吞吐 | 196.47 chunks/s |
+| 并发 | 成功 | Token 吞吐 | TTFT P50 | TTFT P95 | 端到端 P95 | 说明 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 24/24 | 58.13 tok/s | 41.75 ms | 45.60 ms | 1149 ms | 基线 |
+| 4 | 24/24 | 190.73 tok/s | 58.58 ms | 71.80 ms | 1521 ms | |
+| 8 | 24/24 | 379.82 tok/s | 69.18 ms | 80.28 ms | 1377 ms | |
+| 16 | 24/24 | 554.48 tok/s | 76.54 ms | 82.74 ms | 1389 ms | 容量上限（2×8） |
+| 24 | 24/24 | 541.62 tok/s | 80.97 ms | 1523.97 ms | 2822 ms | 超容量，经有界等待全部成功 |
 
-双真实副本（同一 8GB GPU 上以 `gpu-memory-utilization 0.3` 启动第二个 vLLM 实例并注册为 `vllm-real-2`）相同负载下：16/16 成功，网关分布 `vllm-real-1=10 / vllm-real-2=6`，TTFT P50 62.95ms / P95 79.30ms，请求吞吐 4.145 req/s，输出块吞吐 198.98 chunks/s（`benchmarks/results/benchmark-20261222-014758.json`）。
+- **容量等待 A/B（c=24）**：成功率 16/24（66.7%）→ **24/24（100%）**；持续 24 VU × 96 请求成功率 16/96（16.7%）→ **82/96（85.4%）**；代价是排队请求的 TTFT 尾延迟增加（可配置 `capacity-wait-ms` 权衡）。
+- **持续稳定性（c=16，240 请求）**：240/240 成功，11.776 req/s，753.66 tok/s，TTFT P50 73.82ms / P95 98.68ms / P99 106.46ms，Worker 分布 120/120，重试 0；网关内存 430.8MB → 434.3MB，结束后 Redis 租约清空、熔断均为 `CLOSED`。结果文件 `benchmarks/results/loadtest-20261222-023846.json`。
 
 ## 技术文档导航
 

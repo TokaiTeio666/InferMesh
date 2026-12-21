@@ -54,13 +54,14 @@ infermesh:
   workers: []
   scheduler:
     strategy: ${INFERMESH_SCHEDULER_STRATEGY:llm-aware}
-    waiting-weight: 0.35
-    running-weight: 0.25
-    kv-cache-weight: 0.25
-    ttft-weight: 0.15
+    waiting-weight: 0.20
+    running-weight: 0.15
+    kv-cache-weight: 0.20
+    ttft-weight: 0.45
     max-kv-cache-usage: 0.95
     ttft-target-seconds: 2.0
     max-pick-attempts: 3
+    tie-break-epsilon: ${INFERMESH_SCHEDULER_TIE_EPSILON:0.01}
   metrics:
     scrape-interval-ms: 2000
     stale-after-ms: 10000
@@ -77,6 +78,8 @@ infermesh:
     stream-idle-timeout-ms: 60000
     total-timeout-ms: 300000
     max-retries: 2
+    capacity-wait-ms: ${INFERMESH_CAPACITY_WAIT_MS:3000}
+    capacity-retry-interval-ms: 50
   circuit-breaker:
     enabled: true
     window-size: 10

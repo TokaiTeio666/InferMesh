@@ -7,7 +7,7 @@
 
 | 形态 | 适用场景 | 启动方式 | 验证程度 |
 | --- | --- | --- | --- |
-| 本机脚本（推荐开发/演示） | 本机 Java + Docker 基础设施，控制面以本地进程编排器管理 Mock Worker | `scripts/start-local.ps1` | 已完整实测（21 单测 + 56 项端到端） |
+| 本机脚本（推荐开发/演示） | 本机 Java + Docker 基础设施，控制面以本地进程编排器管理 Mock Worker | `scripts/start-local.ps1` | 已完整实测（24 单测 + 58 项端到端） |
 | Docker Compose | 单机容器化演示栈；控制面容器内启动 Mock Worker 子进程 | `scripts/build.ps1 -SkipTests` 后 `docker compose -f deploy/docker-compose.yml up -d --build` | 核心服务已实测；Prometheus/Grafana 配置已校验 |
 | Kubernetes（演示栈） | 集群内运行控制面/网关 + Mock Worker；用于验证对账与 API | `deploy/kubernetes/` | 清单已提供；当前开发机无 K8s 集群，未做集群内实测 |
 | Kubernetes + 真实 vLLM | GPU 集群，vLLM Worker 为独立 Pod/Service，通过 `/admin/workers` 注册 | `deploy/kubernetes/40-vllm-worker.yaml` + 注册命令 | 真实 vLLM 在 Docker 下单机已实测；K8s 清单待集群验证 |
@@ -167,6 +167,8 @@ Prometheus 配置中的 Mock Worker 目标覆盖 `19001–19005`；Worker 更多
 | `infermesh_stream_interrupted_total` | Counter | `worker` | 已开始流式后中断次数 |
 | `infermesh_circuit_transitions_total` | Counter | `state` | 熔断状态迁移次数 |
 | `infermesh_rate_limit_decisions_total` | Counter | `tenant`, `result`, `fallback` | 限流放行/拒绝 |
+| `infermesh_capacity_wait_total` | Counter | — | 因合格 Worker 并发租约已满而进入容量等待的调度次数 |
+| `infermesh_capacity_wait_exhausted_total` | Counter | — | 容量等待超过 `capacity-wait-ms` 后仍无槽位并返回 503 的次数 |
 | `infermesh_proxy_requests_total` 等 | — | `application=infermesh-gateway` | 公共标签 |
 
 ### 常用 PromQL
@@ -219,6 +221,7 @@ Compose 已通过 `deploy/grafana/provisioning/datasources/prometheus.yml` 自�
 
 - **触发条件**：仅 `autoscalingEnabled=true` 的部署参与；平均等待请求 > 5/Worker 或平均 KV Cache > 0.85 触发 +1；完全空闲且 KV < 0.25 持续超过 `scaleDownCooldown` 触发 -1。
 - **手动触发评估**：`POST /admin/autoscaling/evaluate`（通过 `GET /admin/autoscaling/status` 查看冷却与最近动作）。
+- **过载准入**：当所有合格 Worker 的并发租约已满时，网关默认按 50ms 轮询等待最多 `infermesh.proxy.capacity-wait-ms=3000` 再返回 503（可通过环境变量 `INFERMESH_CAPACITY_WAIT_MS` 或启动参数覆盖）。该值越大，突发时成功率越高但排队尾延迟越大，需按业务 SLO 调整；过载行为压测数据见 [09 · 测试与性能实验](09-testing.md) 9.10。
 - **扩缩边界**：`minReplicas` / `maxReplicas`；Ready 副本数未追上期望副本时不会继续扩容。
 - **Mock 环境注意**：网关预占并发上限等于 Worker `maxConcurrency`，因此等待队列通常不会增长；Mock 场景下扩缩容主要由 KV Cache 指标驱动。真实 vLLM 可通过调高网关侧 `maxConcurrency`（若希望允许在推理引擎内排队）来观察等待队列指标。
 - **GPU 资源**：本地编排器不具备 GPU 调度能力；K8s 生产环境需监控 GPU 可分配量、Pending Pod 与 `nvidia.com/gpu` 配额，不能把"副本数增加"等同于"容量增加"。
@@ -279,7 +282,7 @@ Compose 已通过 `deploy/grafana/provisioning/datasources/prometheus.yml` 自�
 | Worker `UNHEALTHY` | 健康检查失败、进程死亡、Mock 处于 `NOT_READY` | `curl <endpoint>/health` 与 `/internal/status`；重置 Mock 故障 `POST /internal/fault {"mode":"NORMAL"}`；查看控制面日志是否自动重启 |
 | 网关日志警告无法刷新 Registry | Redis 不可达或键前缀不一致 | 确认 Redis 容器/端口；对齐 `infermesh.redis.key-prefix` 与 `infermesh.control-plane.registry.key-prefix`、`registry-key` 与 `registry.key` |
 | 请求返回 `404 model_not_found` | 模型未注册/没有 Worker 使用该模型/网关注册表尚未刷新 | 检查 `/admin/models/{id}` 与 `/admin/gateway/workers`；等待 2–4 秒注册表刷新；确认 Worker 的 `modelId` 与请求 `model` 一致 |
-| 请求返回 `503 no_available_worker` | 没有合格 Worker：全部 DRAINING/UNHEALTHY/熔断/取消或并发预占已满 | 查 `/admin/gateway/workers` 的 `filterReason`、`circuitState`、`virtualInflight`；扩容；重置熔断 `/internal/circuit/reset?workerId=...` |
+| 请求返回 `503 no_available_worker` | 没有合格 Worker（全部 DRAINING/UNHEALTHY/熔断/被过滤），或合格 Worker 的并发租约在等待 `capacity-wait-ms` 后仍满 | 查 `/admin/gateway/workers` 的 `filterReason`、`circuitState`、`virtualInflight` 与 `infermesh_capacity_wait_exhausted_total`；扩容；重置熔断 `/internal/circuit/reset?workerId=...`；必要时增大 `proxy.capacity-wait-ms` |
 | 请求返回 `503 no_workers` | Redis 中没有任何 Worker 注册 | 确认控制面已启动且 Redis 发布成功；`GET /admin/status` 查看 `redisAvailable` / `publishedWorkers` |
 | 请求返回 `503 circuit_open` | 所有候选 Worker 均被熔断打开 | 查控制面 Worker 日志/指标；修复慢/错 Worker；等待 `open-duration-ms` 半开探测或手动 reset |
 | 请求返回 `429 rate_limit_exceeded` | 令牌桶耗尽 | 等待 `X-RateLimit-*` 恢复；换用其他 API Key；调整 `infermesh.auth.api-keys[].rpm`；Redis 不可用时检查本地回退与 `rate-limit.local-fallback-enabled` |

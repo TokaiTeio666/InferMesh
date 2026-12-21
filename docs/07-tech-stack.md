@@ -151,5 +151,5 @@ Mock Worker 建议支持：
 | Redis 访问 | 网关使用 `ReactiveStringRedisTemplate`（Lettuce）；控制面使用 `StringRedisTemplate` | 均为 Lua 脚本原子操作 |
 | 指标采集 | 网关直接抓取 Worker `/metrics`；Actuator 暴露平台 `/actuator/prometheus`；Compose 含 Prometheus + Grafana | 调度不依赖 Prometheus 可用性；Prometheus 用于外部可观测性 |
 | OpenTelemetry | 尚未接入 | `requestId` 已在响应头与日志路径中透传；链路追踪作为后续工作 |
-| k6 / Locust | 当前使用 Python 标准库实现 `scripts/benchmark.py` 与 `scripts/verify_platform.py` | 不依赖额外压测工具，便于复现；后续可替换为 k6/Locust |
+| k6 / Locust | 当前使用 Python 标准库实现 `scripts/benchmark.py`（策略对比）、`scripts/loadtest.py`（持久连接、多并发档位真实压测）与 `scripts/verify_platform.py` | 不依赖额外压测工具，便于复现；后续可替换为 k6/Locust |
 | vLLM | 已验证 `vllm/vllm-openai:latest`（vLLM 0.35.0）与 Qwen2.5-0.5B-Instruct | 真实推理与 Prometheus 指标解析已实测 |

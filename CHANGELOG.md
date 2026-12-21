@@ -2,6 +2,34 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/)；版本仍处于早期开发阶段。
 
+## [Unreleased] — 第二轮压测与迭代改进（2026-12-22）
+
+### Added
+
+- `scripts/loadtest.py`：真实压测工具（每个 VU 复用 HTTP/1.1 keep-alive 连接、多并发档位、流式/非流式、`stream_options.include_usage` 真实 Token 统计、`ignore_eos` 固定输出长度、TTFT/TPOT/延迟/分布/错误/重试统计，结果输出 JSON）。
+- 网关新增配置 `infermesh.scheduler.tie-break-epsilon`（默认 0.01）、`infermesh.proxy.capacity-wait-ms`（默认 3000）、`infermesh.proxy.capacity-retry-interval-ms`（默认 50）。
+- 网关新增指标 `infermesh_capacity_wait_total`、`infermesh_capacity_wait_exhausted_total`。
+- `verify_platform.py` 新增 2 项容量等待端到端检查（56 → 58 项）；调度器新增 3 个单元测试（21 → 24 项）。
+
+### Changed
+
+- **LLM-aware 默认权重**调整为 `waiting 0.20 / running 0.15 / kv 0.20 / ttft 0.45`（原 `0.35 / 0.25 / 0.25 / 0.15`）。
+- **近等分公平轮转**：LLM-aware 对分数在 `best + tie-break-epsilon` 内的候选、Least Loaded 对相同 `effectiveLoad`/`waitingRequests` 的候选进行按模型轮转。
+- **有界容量等待**：调度器区分 `capacityExhausted` 与无合格 Worker；网关对容量已满情况按 50ms 重试调度最多 3s，超时才返回 `503 no_available_worker`（`capacity-wait-ms=0` 可恢复立即拒绝）。
+- 文档/脚本中的测试计数、默认权重、新增配置与指标同步更新至 09/11/13/14/15/16/17、README、CONTRIBUTING。
+
+### Fixed
+
+- Mock Worker 流式请求的 TTFT 指标之前记录了整请求耗时，现改为按配置的首 Token 延迟登记 `vllm:time_to_first_token_seconds_*`，与真实 vLLM 语义一致。
+
+### Testing / Performance（本机实测，详见 docs/09-testing.md 9.10）
+
+- Mock 慢 Worker 调度：LLM-aware 平均 TTFT 214.82ms → 117.53ms、P95 898.17ms → 109.75ms、慢 Worker 请求 7/48 → 1/48；最终相较 Round Robin 平均 TTFT -68.3%、P95 -88.1%、吞吐 +40.4%。
+- 真实 vLLM 两副本 c=16 持续 240 请求：240/240 成功、11.776 req/s、753.66 tok/s、TTFT P50 73.82ms / P95 98.68ms / P99 106.46ms，分布 120/120，0 重试；网关内存 430.8MB → 434.3MB，租约清空。
+- 过载容量等待 A/B（c=24）：短突发成功率 66.7% → 100%；24 VU × 96 持续突发 16.7% → 85.4%，排队尾延迟增加为已记录权衡。
+- 公平性 A/B（顺序 40 请求）：Least Loaded 分布 17/23（CV 0.15）→ 20/20（CV 0.00）。
+- 单元测试 24 项全部通过；端到端检查 58 项全部通过。
+
 ## [0.1.0-SNAPSHOT] — 2026-12-22
 
 首个可运行版本：从设计文档落地为可在本机启动、被调用并通过真实 vLLM 验证的分布式推理平台。
@@ -41,8 +69,8 @@
 
 **测试与实测**
 
-- 单元测试 21 项（common 4、gateway 13、control-plane 4）。
-- 端到端验证脚本 56 项检查（`scripts/verify_platform.py`）。
+- 单元测试 21 项（common 4、gateway 13、control-plane 4；第二轮迭代后当前为 24 项，见 Unreleased）。
+- 端到端验证脚本 56 项检查（`scripts/verify_platform.py`；第二轮迭代后当前为 58 项，见 Unreleased）。
 - 调度策略对比（Mock 3 Worker，其中 1 个 +800ms 慢实例）：LLM-aware 平均 TTFT 232.71ms vs Round Robin 370.65ms；吞吐 9.701 vs 7.754 req/s。
 - 真实 vLLM 0.35.0 + Qwen2.5-0.5B-Instruct（RTX 4070 Laptop 8GB）单/双副本接入验证与压测；原始结果保存在 `benchmarks/results/`。
 - 多网关共享 Redis 租约验证（2 网关、16 并发、2×8 并发上限 Worker，8/8 分布无超卖）。

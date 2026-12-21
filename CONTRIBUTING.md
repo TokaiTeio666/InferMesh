@@ -43,9 +43,13 @@
 # 端到端验证（需平台已启动）
 python .\scripts\verify_platform.py
 
-# 压测（自动部署 3 个 Mock Worker，其中一个注入慢延迟）
+# 压测：调度策略对比（自动部署 3 个 Mock Worker，其中一个注入慢延迟）
 python .\scripts\benchmark.py --prepare --model bench-qwen-7b --replicas 3 `
   --requests 48 --concurrency 8 --max-tokens 32 --slow-worker-index 2 --slow-delay-ms 800
+
+# 压测：多并发档位真实负载（持久连接、固定 Token 数、可指定网关实例与策略）
+python .\scripts\loadtest.py --model qwen-real --concurrencies 1,4,8,16,24 `
+  --requests 24 --max-tokens 64 --include-usage --ignore-eos --label my-loadtest
 
 # 停止
 .\scripts\stop-local.ps1 -AppsOnly
@@ -84,7 +88,8 @@ mvn -pl infermesh-control-plane -am test
 ### 修改网关 / 调度器
 
 - 单元测试至少覆盖：候选过滤、评分、预占冲突重试、重试边界。
-- 运行 `python scripts/verify_platform.py`，确认 56 项端到端检查仍通过。
+- 运行 `python scripts/verify_platform.py`，确认 58 项端到端检查仍通过。
+- 涉及调度权重、公平性或准入行为时，运行 `scripts/loadtest.py` 与/或 `scripts/benchmark.py` 做前后 A/B，并将原始 JSON 结果保存到 `benchmarks/results/`。
 - 涉及流式行为时，确认：
   - 首个 Token 前失败可故障转移且不提前提交响应头；
   - 已输出 Token 后失败只发送 `stream_interrupted` 事件、不发送 `[DONE]`；

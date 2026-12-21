@@ -53,6 +53,7 @@ public class SchedulerService {
 
     private final AtomicReference<SchedulingStrategy> strategy;
     private final ConcurrentHashMap<String, AtomicInteger> roundRobinCounters = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicInteger> tieBreakCounters = new ConcurrentHashMap<>();
     /**
      * Short critical section around score evaluation + initial lease request.
      * It guarantees that a second request on this gateway sees the pending
@@ -124,7 +125,7 @@ public class SchedulerService {
         if (index >= attempts.size()) {
             recordDecision(currentStrategy, "reservation_exhausted", "none");
             return Mono.error(new NoAvailableWorkerException(model,
-                    "all " + attempts.size() + " candidate(s) reached their concurrency lease limit"));
+                    "all " + attempts.size() + " candidate(s) reached their concurrency lease limit", true));
         }
         CandidateEvaluation candidate = attempts.get(index);
         WorkerRegistration worker = candidate.worker();
@@ -178,6 +179,15 @@ public class SchedulerService {
                         .thenComparingInt(e -> e.score().waitingRequests())
                         .thenComparingDouble(e -> e.score().score())
                         .thenComparing(e -> e.worker().id()));
+                // Workers with the same effective load and queue depth are a tie:
+                // rotate them so sequential low-concurrency traffic is spread evenly.
+                int end = 1;
+                while (end < copy.size()
+                        && copy.get(end).score().effectiveLoad() == copy.get(0).score().effectiveLoad()
+                        && copy.get(end).score().waitingRequests() == copy.get(0).score().waitingRequests()) {
+                    end++;
+                }
+                rotatePrefix(copy, end, model);
                 return copy;
             }
             case LLM_AWARE -> {
@@ -185,11 +195,35 @@ public class SchedulerService {
                         .comparingDouble((CandidateEvaluation e) -> e.score().score())
                         .thenComparingInt(e -> e.score().effectiveLoad())
                         .thenComparing(e -> e.worker().id()));
+                // Near-equal scores (e.g. idle workers differing only by historical
+                // TTFT noise) should not pin all traffic to one replica. Rotate the
+                // top group within tieBreakEpsilon; clear score differences still win.
+                if (copy.size() > 1) {
+                    double best = copy.get(0).score().score();
+                    double epsilon = Math.max(0.0, properties.getScheduler().getTieBreakEpsilon());
+                    int end = 1;
+                    while (end < copy.size() && copy.get(end).score().score() <= best + epsilon) {
+                        end++;
+                    }
+                    rotatePrefix(copy, end, model);
+                }
                 return copy;
             }
             default -> {
                 return copy;
             }
+        }
+    }
+
+    private void rotatePrefix(List<CandidateEvaluation> ordered, int length, String model) {
+        if (length <= 1) {
+            return;
+        }
+        List<CandidateEvaluation> prefix = new ArrayList<>(ordered.subList(0, length));
+        AtomicInteger counter = tieBreakCounters.computeIfAbsent(model, k -> new AtomicInteger(0));
+        int start = Math.floorMod(counter.getAndIncrement(), length);
+        for (int i = 0; i < length; i++) {
+            ordered.set(i, prefix.get((start + i) % length));
         }
     }
 

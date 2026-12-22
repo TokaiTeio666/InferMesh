@@ -64,6 +64,10 @@ def json_body(raw):
         return raw.decode("utf-8", errors="replace")
 
 
+class WaitTimeout(Exception):
+    """Raised by wait_until; callers may record it as a failed check instead of aborting."""
+
+
 def wait_until(predicate, timeout, interval=0.5, description="condition"):
     deadline = time.time() + timeout
     last = None
@@ -76,7 +80,7 @@ def wait_until(predicate, timeout, interval=0.5, description="condition"):
         except Exception as e:
             last = e
         time.sleep(interval)
-    raise TimeoutError(f"timed out waiting for {description} (last={last!r})")
+    raise WaitTimeout(f"timed out waiting for {description} (last={last!r})")
 
 
 class Platform:
@@ -214,12 +218,12 @@ def main():
 
     print("== 0. Platform health ==")
     try:
-        wait_until(lambda: http("GET", p.cp + "/actuator/health", timeout=3)[0] == 200,
-                   15, 0.5, "control plane health")
-        c.ok(True, "control plane is healthy")
-        wait_until(lambda: http("GET", p.gw + "/actuator/health", timeout=3)[0] == 200,
-                   15, 0.5, "gateway health")
-        c.ok(True, "gateway is healthy")
+        cp_health = wait_until(lambda: http("GET", p.cp + "/actuator/health", timeout=3)[0] == 200,
+                               15, 0.5, "control plane health")
+        c.ok(cp_health, "control plane is healthy")
+        gw_health = wait_until(lambda: http("GET", p.gw + "/actuator/health", timeout=3)[0] == 200,
+                               15, 0.5, "gateway health")
+        c.ok(gw_health, "gateway is healthy")
         status, _, body = p.admin("GET", "/admin/status")
         c.eq(status, 200, "admin API accepts the admin key")
     except Exception as e:
@@ -364,9 +368,11 @@ def main():
         detail = wait_ready(p, model, 1, timeout=40)
         c.eq(len([w for w in detail["workers"] if w["state"] != "DRAINING"]), 1,
              "drained workers are terminated")
-        wait_until(lambda: len(p.gateway_workers(model)["workers"]) == 1, 15, 0.5,
-                   "gateway to forget removed workers")
-        c.ok(True, "gateway removes drained workers from the schedule pool")
+        remaining = wait_until(lambda: len(p.gateway_workers(model)["workers"]) == 1, 15, 0.5,
+                               "gateway to forget removed workers")
+        c.ok(remaining, "gateway removes drained workers from the schedule pool")
+        c.ok(all(w["state"] != "DRAINING" for w in p.gateway_workers(model)["workers"]),
+             "no drained worker remains in the gateway registry")
 
         print("== 10. Worker failure -> retry -> circuit breaker ==")
         p.admin("PATCH", f"/admin/models/{model}/scale", {"replicas": 2})

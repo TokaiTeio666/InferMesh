@@ -86,6 +86,7 @@ services:
     image: prom/prometheus:v2.53.0
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
     ports:
       - "19090:9090"
     depends_on:
@@ -100,7 +101,17 @@ services:
       GF_USERS_DEFAULT_THEME: light
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
       - "13000:3000"
     depends_on:
       - infermesh-prometheus
+
+  # Fault injection for coordination tests (Redis latency/partitions).
+  # Not started by default: docker compose --profile chaos up infermesh-toxiproxy
+  infermesh-toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    profiles: ["chaos"]
+    ports:
+      - "18474:8474"
+      - "26379:26379"

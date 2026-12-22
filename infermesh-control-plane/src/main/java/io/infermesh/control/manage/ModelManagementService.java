@@ -455,7 +455,7 @@ public class ModelManagementService {
         view.put("slot", worker.slot());
         view.put("port", worker.port());
         view.put("nodeName", worker.nodeName());
-        view.put("pid", worker.managed() ? orchestrator.pid(worker.workerId()) : null);
+        view.put("pid", worker.managed() ? orchestrator.pid(worker.workerId()).orElse(null) : null);
         view.put("lastHeartbeatMillis", millis(worker.lastHeartbeat()));
         view.put("createdAtMillis", millis(worker.createdAt()));
         view.put("updatedAtMillis", millis(worker.updatedAt()));

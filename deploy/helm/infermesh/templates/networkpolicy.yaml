@@ -1,0 +1,38 @@
+{{- if .Values.networkPolicy.enabled }}
+# Defense in depth. Requires a CNI that enforces NetworkPolicy (Calico/Cilium);
+# kind's default kindnet does NOT enforce these rules.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: infermesh-internal-only
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  podSelector:
+    matchLabels:
+      app: infermesh-control-plane
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: infermesh-gateway
+      ports:
+        - port: 18081
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: infermesh-gateway-internal
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  podSelector:
+    matchLabels:
+      app: infermesh-gateway
+  policyTypes: ["Ingress"]
+  ingress:
+    # /v1 from anywhere in the cluster (Ingress controller reaches the pod).
+    - ports:
+        - port: 18080
+      from:
+        - namespaceSelector: {}
+{{- end }}

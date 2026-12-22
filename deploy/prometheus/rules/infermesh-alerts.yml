@@ -1,0 +1,177 @@
+groups:
+  - name: infermesh.availability
+    interval: 30s
+    rules:
+      - alert: InferMeshNoEligibleWorkers
+        expr: sum(infermesh_worker_state{state="READY"}) by (model) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No READY workers for model {{ $labels.model }}"
+          description: "All workers for this model are unhealthy, draining, or ejected."
+
+      - alert: InferMeshAllCircuitsOpen
+        expr: |
+          (sum(infermesh_circuit_state{state="OPEN"}) by (model) > 0)
+          and
+          (sum(infermesh_worker_state{state="READY"}) by (model) == 0)
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "All workers for {{ $labels.model }} are circuit-broken"
+
+      - alert: InferMeshHighErrorRate
+        expr: |
+          sum(rate(infermesh_proxy_requests_total{outcome=~"failure|timeout|stream_error"}[5m])) by (model)
+          /
+          clamp_min(sum(rate(infermesh_proxy_requests_total[5m])) by (model), 1)
+          > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Error rate above 5% for {{ $labels.model }}"
+
+  - name: infermesh.latency
+    interval: 30s
+    rules:
+      - alert: InferMeshTtftP95High
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, model) (rate(infermesh_ttft_seconds_bucket[5m]))
+          ) > 1.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TTFT P95 above 1.5s for {{ $labels.model }}"
+
+      - alert: InferMeshStreamInterruptions
+        expr: sum(rate(infermesh_stream_interrupted_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stream interruptions above 0.5/s"
+
+  - name: infermesh.queue
+    interval: 30s
+    rules:
+      - alert: InferMeshQueueBacklog
+        expr: sum(infermesh_queue_depth) by (model) > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queue depth above 500 for {{ $labels.model }}"
+          description: "Requests are waiting for capacity; check workers and autoscaling."
+
+      - alert: InferMeshQueueWaitHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, model) (rate(infermesh_queue_wait_seconds_bucket[5m]))
+          ) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queue wait P95 above 20s for {{ $labels.model }}"
+
+      - alert: InferMeshQueueTimeouts
+        expr: sum(rate(infermesh_queue_timeout_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queued requests are timing out"
+
+      - alert: InferMeshCapacityWaitExhausted
+        expr: sum(rate(infermesh_capacity_wait_exhausted_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Capacity wait exhausted (503 no_available_worker)"
+
+  - name: infermesh.degradation
+    interval: 30s
+    rules:
+      - alert: InferMeshDegradedL2
+        expr: infermesh_degradation_level >= 2
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service degraded at L2+ (P2/P3 rejected)"
+
+      - alert: InferMeshDegradedL3
+        expr: infermesh_degradation_level >= 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service degraded at L3 (only P0 allowed)"
+
+      - alert: InferMeshDegradationRejections
+        expr: sum(rate(infermesh_degradation_rejections_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Degradation is rejecting traffic"
+
+  - name: infermesh.coordination
+    interval: 30s
+    rules:
+      - alert: InferMeshLeaseRenewFailures
+        expr: sum(rate(infermesh_lease_renew_failures_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Lease renewal failures (long streams may lose leases)"
+
+      - alert: InferMeshDrainBlockedUnknown
+        expr: sum(rate(infermesh_drain_blocked_unknown_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Draining is blocked by unknown in-flight state (Redis issue)"
+
+      - alert: InferMeshRetryBudgetExhausted
+        expr: sum(rate(infermesh_retry_budget_exhausted_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Retry budget exhausted; failures are not being retried"
+
+      - alert: InferMeshOwnerExpired
+        expr: sum(rate(infermesh_owner_expired_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queued requests were dropped because their owner gateway expired"
+
+  - name: infermesh.platform
+    interval: 30s
+    rules:
+      - alert: InferMeshGatewayDown
+        expr: up{job="infermesh-gateway"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway target is down"
+
+      - alert: InferMeshControlPlaneDown
+        expr: up{job="infermesh-control-plane"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Control plane target is down"

@@ -8,6 +8,7 @@ public class ControlPlaneProperties {
     private String instanceId = "control-plane-1";
     private String adminKey = "infermesh-admin-key";
     private String gatewayUrl = "http://127.0.0.1:18080";
+    private Coordination coordination = new Coordination();
     private Orchestrator orchestrator = new Orchestrator();
     private Reconcile reconcile = new Reconcile();
     private Autoscaling autoscaling = new Autoscaling();
@@ -35,6 +36,31 @@ public class ControlPlaneProperties {
 
     public void setGatewayUrl(String gatewayUrl) {
         this.gatewayUrl = gatewayUrl;
+    }
+
+    public Coordination getCoordination() {
+        return coordination;
+    }
+
+    public void setCoordination(Coordination coordination) {
+        this.coordination = coordination;
+    }
+
+    /**
+     * Coordination namespace shared by gateway and control plane. Both sides must
+     * use the same prefix, otherwise draining observes zero leases and terminates
+     * busy workers.
+     */
+    public static class Coordination {
+        private String keyPrefix = "infermesh:";
+
+        public String getKeyPrefix() {
+            return keyPrefix;
+        }
+
+        public void setKeyPrefix(String keyPrefix) {
+            this.keyPrefix = keyPrefix;
+        }
     }
 
     public Orchestrator getOrchestrator() {

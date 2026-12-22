@@ -10,6 +10,8 @@ import io.infermesh.control.registry.RegistryRepository;
 import io.infermesh.control.registry.WorkerEntity;
 import io.infermesh.control.registry.WorkerRegistryPublisher;
 import io.infermesh.control.support.WorkerClient;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -48,6 +50,7 @@ public class Reconciler {
     private final WorkerRegistryPublisher publisher;
     private final InflightInspector inflightInspector;
     private final ControlPlaneProperties properties;
+    private final MeterRegistry meterRegistry;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final ConcurrentHashMap<String, Long> drainingSince = new ConcurrentHashMap<>();
@@ -58,13 +61,15 @@ public class Reconciler {
                       WorkerClient workerClient,
                       WorkerRegistryPublisher publisher,
                       InflightInspector inflightInspector,
-                      ControlPlaneProperties properties) {
+                      ControlPlaneProperties properties,
+                      MeterRegistry meterRegistry) {
         this.repository = repository;
         this.orchestrator = orchestrator;
         this.workerClient = workerClient;
         this.publisher = publisher;
         this.inflightInspector = inflightInspector;
         this.properties = properties;
+        this.meterRegistry = meterRegistry;
     }
 
     public void triggerAsync() {
@@ -177,18 +182,24 @@ public class Reconciler {
             }
             long since = drainingSince.computeIfAbsent(worker.workerId(), k -> System.currentTimeMillis());
             long elapsed = System.currentTimeMillis() - since;
-            Optional<Integer> inflight = inflightInspector.inflight(worker.workerId());
-            boolean noInflight = inflight.isEmpty() || inflight.get() == 0;
+            InflightInspector.Inflight inflight = inflightInspector.inflightState(worker.workerId());
             long drainTimeout = properties.getReconcile().getDrainTimeoutMs();
             long drainMaxWait = properties.getReconcile().getDrainMaxWaitMs();
+            // Fail closed: only KNOWN_ZERO (or hitting the hard max wait) allows termination.
             boolean canStop = elapsed >= drainTimeout
-                    && (noInflight || elapsed >= drainMaxWait);
+                    && (inflight.safelyDrained() || elapsed >= drainMaxWait);
+            if (inflight.state() == InflightInspector.DrainState.UNKNOWN) {
+                Counter.builder("infermesh_drain_blocked_unknown_total")
+                        .register(meterRegistry)
+                        .increment();
+            }
             if (canStop) {
                 orchestrator.stop(worker.workerId());
                 repository.deleteWorker(worker.workerId());
                 drainingSince.remove(worker.workerId());
                 lastRestartMillis.remove(worker.workerId());
-                log.info("terminated drained worker {} (inflight={})", worker.workerId(), inflight.orElse(-1));
+                log.info("terminated drained worker {} (inflight={}, state={})",
+                        worker.workerId(), inflight.count(), inflight.state());
             }
         }
 
@@ -255,7 +266,7 @@ public class Reconciler {
                         orchestrator.start(specFor(worker, deployment));
                         repository.updateWorker(worker.forRestart(WorkerRegistration.STATE_STARTING, "RESTARTING", now));
                         log.warn("worker {} process was not alive; restarted pid={}", worker.workerId(),
-                                orchestrator.pid(worker.workerId()));
+                                orchestrator.pid(worker.workerId()).orElse(null));
                         return;
                     } catch (Exception e) {
                         log.error("failed to restart worker {}: {}", worker.workerId(), e.toString());

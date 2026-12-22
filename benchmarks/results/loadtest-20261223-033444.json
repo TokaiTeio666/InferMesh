@@ -1,0 +1,150 @@
+{
+  "timestamp": "2026-12-23T03:34:44+0800",
+  "label": "v3-soak-smoke",
+  "notes": "",
+  "model": "qwen-7b",
+  "gateway": "http://127.0.0.1:18080",
+  "stream": true,
+  "include_usage": false,
+  "ignore_eos": false,
+  "max_tokens": 16,
+  "requests_per_level": 32,
+  "concurrencies": [
+    8
+  ],
+  "duration_seconds": 60.0,
+  "priority": null,
+  "environment": {
+    "platform": "win32",
+    "python": "3.12.10",
+    "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU, 8188 MiB",
+    "cpu_count": 28,
+    "memory_gb": 31.7,
+    "vllm_version": null,
+    "scheduler": {
+      "strategy": "llm-aware",
+      "availableStrategies": [
+        "round-robin",
+        "least-loaded",
+        "llm-aware"
+      ],
+      "weights": {
+        "waiting": 0.2,
+        "running": 0.15,
+        "kvCache": 0.2,
+        "ttft": 0.45
+      },
+      "maxKvCacheUsage": 0.95,
+      "ttftTargetSeconds": 2.0,
+      "maxPickAttempts": 0,
+      "models": [
+        "qwen-7b",
+        "qwen-real"
+      ]
+    },
+    "workers": [
+      {
+        "id": "dep-de4873d2-w0",
+        "model": "qwen-7b",
+        "maxConcurrency": 8,
+        "queueCapacity": 16
+      },
+      {
+        "id": "dep-de4873d2-w1",
+        "model": "qwen-7b",
+        "maxConcurrency": 8,
+        "queueCapacity": 16
+      },
+      {
+        "id": "vllm-real-1",
+        "model": "qwen-real",
+        "maxConcurrency": 8,
+        "queueCapacity": 8
+      },
+      {
+        "id": "vllm-real-2",
+        "model": "qwen-real",
+        "maxConcurrency": 8,
+        "queueCapacity": 8
+      }
+    ]
+  },
+  "strategy": "llm-aware",
+  "scheduler_after": "llm-aware",
+  "worker_count": 3,
+  "levels": [
+    {
+      "concurrency": 8,
+      "requests": 32,
+      "success": 920,
+      "success_rate": 28.75,
+      "statuses": {
+        "200": 920
+      },
+      "errors": {},
+      "wall_seconds": 60.226,
+      "request_throughput": 15.276,
+      "token_throughput": 244.41,
+      "output_tokens_total": 14720,
+      "usage_tokens_total": null,
+      "ttft_ms_p50": 138.86,
+      "ttft_ms_p95": 140.65,
+      "ttft_ms_p99": 141.83,
+      "ttft_ms_avg": 138.02,
+      "latency_ms_p50": 524.06,
+      "latency_ms_p95": 528.8,
+      "latency_ms_p99": 530.3,
+      "latency_ms_avg": 523.17,
+      "tpot_ms_p50": 25.67,
+      "tpot_ms_p95": 25.89,
+      "worker_distribution": {
+        "dep-de4873d2-w0": 533,
+        "dep-de4873d2-w1": 387
+      },
+      "worker_load_cv": 0.1587,
+      "attempts": {
+        "1": 920
+      },
+      "retried_requests": 0,
+      "samples": [
+        {
+          "timestamp": "2026-12-23T03:33:44+0800",
+          "requests_so_far": 0,
+          "errors_so_far": 0,
+          "gateway_rss_mb": 459.2,
+          "redis_lease_keys": 3,
+          "redis_queue_keys": 13
+        },
+        {
+          "timestamp": "2026-12-23T03:33:59+0800",
+          "requests_so_far": 232,
+          "errors_so_far": 0,
+          "gateway_rss_mb": 460.1,
+          "redis_lease_keys": 3,
+          "redis_queue_keys": 13
+        },
+        {
+          "timestamp": "2026-12-23T03:34:15+0800",
+          "requests_so_far": 472,
+          "errors_so_far": 0,
+          "gateway_rss_mb": 455.3,
+          "redis_lease_keys": 3,
+          "redis_queue_keys": 13
+        },
+        {
+          "timestamp": "2026-12-23T03:34:30+0800",
+          "requests_so_far": 704,
+          "errors_so_far": 0,
+          "gateway_rss_mb": 469.0,
+          "redis_lease_keys": 3,
+          "redis_queue_keys": 13
+        }
+      ],
+      "gateway_rss_mb_start": 459.2,
+      "gateway_rss_mb_end": 469.0,
+      "gateway_rss_mb_max": 469.0,
+      "redis_lease_keys_max": 3,
+      "redis_lease_keys_end": 3
+    }
+  ]
+}

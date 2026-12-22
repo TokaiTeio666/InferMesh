@@ -15,10 +15,29 @@ spec:
       labels:
         app: infermesh-gateway
     spec:
+      # Longer than queue.max-wait-ms (30s) so queued owners can be released
+      # and in-flight SSE streams can finish on rollout.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: gateway
           image: infermesh/gateway:0.1.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          lifecycle:
+            preStop:
+              exec:
+                # Give queued owners time to be released before SIGTERM.
+                command: ["sh", "-c", "sleep 20"]
           ports:
             - name: http
               containerPort: 18080
@@ -39,15 +58,20 @@ spec:
                   key: api-key
             - name: INFERMESH_SCHEDULER_STRATEGY
               value: llm-aware
+          startupProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 18080
+            periodSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/readiness
               port: 18080
-            initialDelaySeconds: 10
             periodSeconds: 5
           livenessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 18080
             initialDelaySeconds: 20
             periodSeconds: 10
@@ -56,7 +80,25 @@ spec:
               cpu: 250m
               memory: 256Mi
             limits:
+              cpu: "2"
               memory: 768Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: infermesh-gateway
+  namespace: infermesh
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: infermesh-gateway
 ---
 apiVersion: v1
 kind: Service

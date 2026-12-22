@@ -1,0 +1,69 @@
+{
+  "uid": "infermesh-queue",
+  "title": "InferMesh · Queue & Priority",
+  "tags": ["infermesh", "queue"],
+  "timezone": "browser",
+  "editable": true,
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {"from": "now-1h", "to": "now"},
+  "templating": {
+    "list": [
+      {
+        "name": "model",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+        "query": "label_values(infermesh_queue_depth, model)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Queue depth",
+      "gridPos": {"h": 7, "w": 8, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"legendFormat": "{{model}} p{{priority}}", "expr": "sum by (model, priority) (infermesh_queue_depth{model=~\"$model\"})"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Queue wait (p50/p95)",
+      "gridPos": {"h": 7, "w": 8, "x": 8, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"legendFormat": "p50", "expr": "histogram_quantile(0.50, sum by (le) (rate(infermesh_queue_wait_seconds_bucket{model=~\"$model\"}[5m])))"},
+        {"legendFormat": "p95", "expr": "histogram_quantile(0.95, sum by (le) (rate(infermesh_queue_wait_seconds_bucket{model=~\"$model\"}[5m])))"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s"}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Admitted vs rejected",
+      "gridPos": {"h": 7, "w": 8, "x": 16, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"legendFormat": "admitted", "expr": "sum(rate(infermesh_queue_admitted_total{model=~\"$model\"}[5m]))"},
+        {"legendFormat": "rejected {{reason}}", "expr": "sum by (reason) (rate(infermesh_queue_rejected_total[5m]))"},
+        {"legendFormat": "timeout", "expr": "sum(rate(infermesh_queue_timeout_total{model=~\"$model\"}[5m]))"},
+        {"legendFormat": "expired", "expr": "sum(rate(infermesh_queue_expired_total{model=~\"$model\"}[5m]))"}
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Lease reservation results",
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"legendFormat": "{{result}}", "expr": "sum by (result) (rate(infermesh_reservation_total[5m]))"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Priority distribution (request outcomes)",
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"legendFormat": "P{{priority}} {{status_class}}", "expr": "sum by (priority, status_class) (rate(infermesh_request_outcome_total[5m]))"}]
+    }
+  ]
+}

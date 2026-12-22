@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -23,7 +24,7 @@ import java.util.concurrent.TimeUnit;
  * and keeps the Deployment / Worker lifecycle API fully exercisable locally.
  */
 @Component
-public class LocalProcessOrchestrator {
+public class LocalProcessOrchestrator implements WorkerOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(LocalProcessOrchestrator.class);
 
@@ -34,8 +35,58 @@ public class LocalProcessOrchestrator {
         this.properties = properties;
     }
 
+    @Override
     public boolean isEnabled() {
         return "local".equalsIgnoreCase(properties.getOrchestrator().getMode());
+    }
+
+    @Override
+    public String runtimeKind() {
+        return "process";
+    }
+
+    /**
+     * Local mode has no shared Deployment: each worker is an independent process,
+     * so ensure() only starts processes that are missing. Reconciler still owns
+     * port allocation and slot assignment for this runtime.
+     */
+    @Override
+    public void ensure(String deploymentId, int desiredReplicas, WorkerRuntimeSpec spec) {
+        if (isEnabled() && !isAlive(spec.workerId())) {
+            start(spec);
+        }
+    }
+
+    @Override
+    public void drainAndRemove(String deploymentId, String workerId, WorkerRuntimeSpec spec) {
+        stop(workerId);
+    }
+
+    @Override
+    public void removeDeployment(String deploymentId) {
+        processes.keySet().stream()
+                .filter(id -> id.startsWith(deploymentId + "-w"))
+                .toList()
+                .forEach(this::stop);
+    }
+
+    @Override
+    public Optional<WorkerRuntimeStatus> status(String workerId) {
+        Process process = processes.get(workerId);
+        if (process == null) {
+            return Optional.empty();
+        }
+        return Optional.of(WorkerRuntimeStatus.ofProcess(workerId, process.isAlive(), process.pid()));
+    }
+
+    public boolean isAlive(String workerId) {
+        Process process = processes.get(workerId);
+        return process != null && process.isAlive();
+    }
+
+    public Optional<Long> pid(String workerId) {
+        Process process = processes.get(workerId);
+        return process == null ? Optional.empty() : Optional.of(process.pid());
     }
 
     public void start(WorkerRuntimeSpec spec) {
@@ -85,12 +136,7 @@ public class LocalProcessOrchestrator {
         }
     }
 
-    public boolean isAlive(String workerId) {
-        Process process = processes.get(workerId);
-        return process != null && process.isAlive();
-    }
-
-    public Long pid(String workerId) {
+    public Long pidOrNull(String workerId) {
         Process process = processes.get(workerId);
         return process == null ? null : process.pid();
     }

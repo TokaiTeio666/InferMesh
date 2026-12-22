@@ -1,0 +1,191 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: infermesh-control-plane
+  namespace: {{ include "infermesh.namespace" . }}
+---
+{{- if .Values.controlPlane.orchestrator.mode | eq "kubernetes" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: infermesh-control-plane
+  namespace: {{ include "infermesh.namespace" . }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "endpoints", "events"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: infermesh-control-plane
+  namespace: {{ include "infermesh.namespace" . }}
+subjects:
+  - kind: ServiceAccount
+    name: infermesh-control-plane
+    namespace: {{ include "infermesh.namespace" . }}
+roleRef:
+  kind: Role
+  name: infermesh-control-plane
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infermesh-control-plane
+  namespace: {{ include "infermesh.namespace" . }}
+  labels:
+    app: infermesh-control-plane
+    {{- include "infermesh.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.controlPlane.replicas }}
+  selector:
+    matchLabels:
+      app: infermesh-control-plane
+  template:
+    metadata:
+      labels:
+        app: infermesh-control-plane
+      annotations:
+        # Byte-stable template: no timestamps, so reconciles do not roll Pods.
+        infermesh.io/autoscaler-owner: {{ .Values.controlPlane.autoscaler.owner | quote }}
+    spec:
+      serviceAccountName: infermesh-control-plane
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: control-plane
+          image: {{ include "infermesh.controlPlaneImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 18081
+          env:
+            {{- if .Values.postgres.external.enabled }}
+            - name: CONTROL_PLANE_DB_URL
+              value: "jdbc:postgresql://{{ .Values.postgres.external.host }}:{{ .Values.postgres.external.port }}/{{ .Values.postgres.external.database }}"
+            - name: CONTROL_PLANE_DB_USER
+              value: {{ .Values.postgres.external.username | quote }}
+            - name: CONTROL_PLANE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.external.existingSecret | default "infermesh-secrets" }}
+                  key: {{ .Values.postgres.external.passwordSecretKey }}
+            {{- else }}
+            - name: CONTROL_PLANE_DB_URL
+              value: jdbc:postgresql://infermesh-postgres:5432/infermesh
+            - name: CONTROL_PLANE_DB_USER
+              value: infermesh
+            - name: CONTROL_PLANE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: db-password
+            {{- end }}
+            {{- if .Values.redis.external.enabled }}
+            - name: REDIS_HOST
+              value: {{ .Values.redis.external.host | quote }}
+            - name: REDIS_PORT
+              value: {{ .Values.redis.external.port | quote }}
+            {{- else }}
+            - name: REDIS_HOST
+              value: infermesh-redis
+            - name: REDIS_PORT
+              value: "6379"
+            {{- end }}
+            - name: INFERMESH_COORDINATION_KEY_PREFIX
+              value: {{ include "infermesh.coordinationPrefix" . | quote }}
+            - name: INFERMESH_ADMIN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.auth.existingSecret | default "infermesh-secrets" }}
+                  key: {{ .Values.gateway.auth.adminKeySecretKey }}
+            - name: INFERMESH_GATEWAY_URL
+              value: http://infermesh-gateway:18080
+            - name: INFERMESH_ORCHESTRATOR_MODE
+              value: {{ .Values.controlPlane.orchestrator.mode | quote }}
+            - name: INFERMESH_AUTOSCALING_ENABLED
+              value: {{ .Values.controlPlane.autoscaler.enabled | quote }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: INFERMESH_WORKER_HOST
+              value: $(POD_IP)
+            - name: INFERMESH_WORKER_LOG_DIR
+              value: /app/logs/workers
+          startupProbe:
+            httpGet: { path: /actuator/health/readiness, port: 18081 }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 18081 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: 18081 }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: worker-logs
+              mountPath: /app/logs/workers
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: worker-logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infermesh-control-plane
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  type: {{ .Values.controlPlane.service.type }}
+  selector:
+    app: infermesh-control-plane
+  ports:
+    - name: http
+      port: {{ .Values.controlPlane.service.port }}
+      targetPort: 18081
+{{- if .Values.controlPlane.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: infermesh-control-plane
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  minAvailable: {{ .Values.controlPlane.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: infermesh-control-plane
+{{- end }}

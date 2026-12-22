@@ -1,4 +1,10 @@
-# Demo credentials: replace with a real Secret before deploying anywhere shared.
+# LOCAL DEMO ONLY. Never commit real credentials.
+# For any shared cluster create the Secret out-of-band (or use ExternalSecret):
+#   kubectl -n infermesh create secret generic infermesh-secrets \
+#     --from-literal=admin-key="$(openssl rand -hex 32)" \
+#     --from-literal=api-key="$(openssl rand -hex 32)" \
+#     --from-literal=db-password="$(openssl rand -hex 24)"
+# The gateway and control plane should use DIFFERENT admin keys in production.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -6,9 +12,9 @@ metadata:
   namespace: infermesh
 type: Opaque
 stringData:
-  admin-key: infermesh-admin-key
-  api-key: infermesh-local-key
-  db-password: infermesh
+  admin-key: "change-me-before-deploying"
+  api-key: "change-me-before-deploying"
+  db-password: "change-me-before-deploying"
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -16,9 +22,10 @@ metadata:
   name: infermesh-control-plane
   namespace: infermesh
 ---
-# RBAC prepared for Kubernetes-backed model orchestration. The current control
-# plane uses the local/process orchestrator; the external mode registers
-# manually deployed vLLM workers.
+# RBAC for Kubernetes-backed model orchestration and leader election.
+# - apps/deployments (+ scale) for replica management
+# - core pods/services/endpoints/events for discovery
+# - coordination.k8s.io/leases for leader election (required)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -28,12 +35,18 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments", "replicasets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "update", "patch"]
   - apiGroups: [""]
     resources: ["pods", "services", "endpoints", "events"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -67,10 +80,22 @@ spec:
         app: infermesh-control-plane
     spec:
       serviceAccountName: infermesh-control-plane
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: control-plane
           image: infermesh/control-plane:0.1.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: http
               containerPort: 18081
@@ -101,6 +126,8 @@ spec:
                   key: admin-key
             - name: INFERMESH_GATEWAY_URL
               value: http://infermesh-gateway:18080
+            # local = spawn mock worker JVMs inside this pod (dev demo).
+            # kubernetes = Fabric8 manages worker Deployments (V3.1).
             - name: INFERMESH_ORCHESTRATOR_MODE
               value: local
             - name: INFERMESH_WORKER_JAR
@@ -111,24 +138,54 @@ spec:
               value: $(POD_IP)
             - name: INFERMESH_WORKER_LOG_DIR
               value: /app/logs/workers
+          # Liveness must NOT depend on the database: a slow DB must not restart
+          # a healthy process. Readiness includes DB (and Flyway completion).
+          startupProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 18081
+            periodSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/readiness
               port: 18081
-            initialDelaySeconds: 10
             periodSeconds: 5
+            failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/liveness
               port: 18081
-            initialDelaySeconds: 20
+            initialDelaySeconds: 30
             periodSeconds: 10
+            failureThreshold: 3
           resources:
             requests:
               cpu: 250m
               memory: 384Mi
             limits:
               memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: worker-logs
+              mountPath: /app/logs/workers
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: worker-logs
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: infermesh-control-plane
+  namespace: infermesh
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: infermesh-control-plane
 ---
 apiVersion: v1
 kind: Service

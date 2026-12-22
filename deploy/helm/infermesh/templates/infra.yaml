@@ -1,0 +1,145 @@
+{{- if .Values.redis.dev.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infermesh-redis
+  namespace: {{ include "infermesh.namespace" . }}
+  labels:
+    app: infermesh-redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: infermesh-redis
+  template:
+    metadata:
+      labels:
+        app: infermesh-redis
+    spec:
+      containers:
+        - name: redis
+          image: {{ .Values.redis.dev.image }}
+          args: ["redis-server", "--appendonly", {{ if .Values.redis.dev.persistence.enabled }}"yes"{{ else }}"no"{{ end }}]
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            tcpSocket: { port: 6379 }
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.redis.dev.resources | nindent 12 }}
+          {{- if .Values.redis.dev.persistence.enabled }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          {{- end }}
+      {{- if .Values.redis.dev.persistence.enabled }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: infermesh-redis
+      {{- end }}
+---
+{{- if .Values.redis.dev.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: infermesh-redis
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: {{ .Values.redis.dev.persistence.size | default "1Gi" }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: infermesh-redis
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  selector:
+    app: infermesh-redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+{{- end }}
+{{- if .Values.postgres.dev.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infermesh-postgres
+  namespace: {{ include "infermesh.namespace" . }}
+  labels:
+    app: infermesh-postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: infermesh-postgres
+  template:
+    metadata:
+      labels:
+        app: infermesh-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.dev.image }}
+          env:
+            - name: POSTGRES_USER
+              value: infermesh
+            - name: POSTGRES_DB
+              value: infermesh
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: db-password
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "infermesh"]
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.postgres.dev.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          {{- if .Values.postgres.dev.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: infermesh-postgres
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+---
+{{- if .Values.postgres.dev.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: infermesh-postgres
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: {{ .Values.postgres.dev.persistence.size | default "1Gi" }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: infermesh-postgres
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  selector:
+    app: infermesh-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+{{- end }}

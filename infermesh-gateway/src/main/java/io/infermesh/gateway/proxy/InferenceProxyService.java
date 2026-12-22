@@ -607,6 +607,19 @@ public class InferenceProxyService {
                     .tag("outcome", outcome)
                     .register(meterRegistry)
                     .increment();
+            // Unified SLO denominator: every completed request, tagged by class and
+            // whether the platform itself caused the rejection.
+            boolean success = "success".equals(outcome);
+            boolean clientError = "client_error".equals(outcome);
+            boolean platformReject = outcome.startsWith("no_worker") || outcome.startsWith("queue_")
+                    || outcome.startsWith("degraded_") || "circuit_open".equals(outcome);
+            Counter.builder("infermesh_request_outcome_total")
+                    .tag("model", context.model())
+                    .tag("priority", String.valueOf(context.admission() == null ? 1 : context.admission().priority()))
+                    .tag("status_class", success ? "2xx" : clientError ? "4xx" : platformReject ? "platform" : "5xx")
+                    .tag("platform_reject", Boolean.toString(platformReject))
+                    .register(meterRegistry)
+                    .increment();
         } catch (Exception ignored) {
             // Metrics must never fail a request.
         }

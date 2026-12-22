@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Unit tests
+        run: mvn -B -ntp test
+      - name: Package
+        run: mvn -B -ntp package -DskipTests
+      - name: Docker build (gateway)
+        run: docker build -f deploy/docker/gateway.Dockerfile -t infermesh/gateway:ci .
+
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tooling
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/yannh/kubeconform/master/bin/linux/amd64/kubeconform -o /usr/local/bin/kubeconform
+          chmod +x /usr/local/bin/kubeconform
+          curl -fsSL https://get.helm.sh/helm-v3.15.3-linux-amd64.tar.gz -o helm.tgz
+          tar -xzf helm.tgz && mv linux-amd64/helm /usr/local/bin/helm
+      - name: Validate raw manifests
+        run: kubeconform -strict -ignore-missing-schemas -summary deploy/kubernetes/
+      - name: Helm lint
+        run: helm lint deploy/helm/infermesh
+      - name: Helm template
+        run: helm template infermesh deploy/helm/infermesh > /tmp/rendered.yaml
+      - name: Validate rendered chart
+        run: kubeconform -strict -ignore-missing-schemas -summary /tmp/rendered.yaml
+
+  prometheus-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install promtool
+        run: |
+          curl -fsSL https://github.com/prometheus/prometheus/releases/download/v2.53.0/prometheus-2.53.0.linux-amd64.tar.gz -o prom.tgz
+          tar -xzf prom.tgz
+          sudo mv prometheus-2.53.0.linux-amd64/promtool /usr/local/bin/promtool
+      - name: promtool check rules
+        run: promtool check rules deploy/prometheus/rules/*.yml
+      - name: promtool test rules
+        run: promtool test rules deploy/prometheus/rules/infermesh-alerts.test.yml
+
+  dashboards:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Grafana dashboard JSON
+        run: |
+          for f in deploy/grafana/dashboards/*.json; do
+            python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$f"
+          done
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check relative markdown links
+        run: python3 scripts/check_docs_links.py
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

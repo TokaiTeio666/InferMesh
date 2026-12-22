@@ -1,0 +1,134 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infermesh-gateway
+  namespace: {{ include "infermesh.namespace" . }}
+  labels:
+    app: infermesh-gateway
+    {{- include "infermesh.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      app: infermesh-gateway
+  template:
+    metadata:
+      labels:
+        app: infermesh-gateway
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ include "infermesh.gatewayImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ .Values.gateway.preStopSleepSeconds }}"]
+          ports:
+            - name: http
+              containerPort: 18080
+          env:
+            {{- if .Values.redis.external.enabled }}
+            - name: REDIS_HOST
+              value: {{ .Values.redis.external.host | quote }}
+            - name: REDIS_PORT
+              value: {{ .Values.redis.external.port | quote }}
+            {{- else }}
+            - name: REDIS_HOST
+              value: infermesh-redis
+            - name: REDIS_PORT
+              value: "6379"
+            {{- end }}
+            - name: INFERMESH_COORDINATION_KEY_PREFIX
+              value: {{ include "infermesh.coordinationPrefix" . | quote }}
+            - name: INFERMESH_ADMIN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.auth.existingSecret | default "infermesh-secrets" }}
+                  key: {{ .Values.gateway.auth.adminKeySecretKey }}
+            - name: INFERMESH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.auth.existingSecret | default "infermesh-secrets" }}
+                  key: {{ .Values.gateway.auth.apiKeySecretKey }}
+            - name: INFERMESH_SCHEDULER_STRATEGY
+              value: {{ .Values.gateway.scheduler.strategy | quote }}
+          startupProbe:
+            httpGet: { path: /actuator/health/readiness, port: 18080 }
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 18080 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: 18080 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infermesh-gateway
+  namespace: {{ include "infermesh.namespace" . }}
+  labels:
+    {{- include "infermesh.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: infermesh-gateway
+  ports:
+    - name: http
+      port: 18080
+      targetPort: 18080
+{{- if .Values.gateway.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: infermesh-gateway
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  minAvailable: {{ .Values.gateway.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: infermesh-gateway
+{{- end }}
+{{- if .Values.gateway.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: infermesh-gateway
+  namespace: {{ include "infermesh.namespace" . }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: infermesh-gateway
+  minReplicas: {{ .Values.gateway.hpa.minReplicas }}
+  maxReplicas: {{ .Values.gateway.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.gateway.hpa.targetCPUUtilizationPercentage }}
+{{- end }}

@@ -1,0 +1,89 @@
+{
+  "uid": "infermesh-overview",
+  "title": "InferMesh · Overview",
+  "tags": ["infermesh"],
+  "timezone": "browser",
+  "editable": true,
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {"from": "now-1h", "to": "now"},
+  "templating": {
+    "list": [
+      {
+        "name": "model",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+        "query": "label_values(infermesh_proxy_requests_total, model)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Request rate (req/s)",
+      "gridPos": {"h": 5, "w": 6, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"expr": "sum(rate(infermesh_proxy_requests_total{model=~\"$model\"}[5m]))"}]
+    },
+    {
+      "type": "stat",
+      "title": "Success rate",
+      "gridPos": {"h": 5, "w": 6, "x": 6, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"expr": "sum(rate(infermesh_proxy_requests_total{outcome=\"success\",model=~\"$model\"}[5m])) / clamp_min(sum(rate(infermesh_proxy_requests_total{model=~\"$model\"}[5m])),1)"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "max": 1, "min": 0}}
+    },
+    {
+      "type": "stat",
+      "title": "Degradation level",
+      "gridPos": {"h": 5, "w": 6, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"expr": "max(infermesh_degradation_level)"}],
+      "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}, {"color": "red", "value": 2}]}}}
+    },
+    {
+      "type": "stat",
+      "title": "Ready workers",
+      "gridPos": {"h": 5, "w": 6, "x": 18, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"expr": "sum(infermesh_worker_state{state=\"READY\",model=~\"$model\"})"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "TTFT percentiles",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 5},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"legendFormat": "p50", "expr": "histogram_quantile(0.50, sum by (le) (rate(infermesh_ttft_seconds_bucket{model=~\"$model\"}[5m])))"},
+        {"legendFormat": "p95", "expr": "histogram_quantile(0.95, sum by (le) (rate(infermesh_ttft_seconds_bucket{model=~\"$model\"}[5m])))"},
+        {"legendFormat": "p99", "expr": "histogram_quantile(0.99, sum by (le) (rate(infermesh_ttft_seconds_bucket{model=~\"$model\"}[5m])))"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s"}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Request outcomes",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 5},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"legendFormat": "{{outcome}}", "expr": "sum by (outcome) (rate(infermesh_proxy_requests_total{model=~\"$model\"}[5m]))"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Per-worker request rate",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"legendFormat": "{{worker}}", "expr": "sum by (worker) (rate(infermesh_proxy_requests_total{model=~\"$model\"}[5m]))"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Worker KV cache usage",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"legendFormat": "{{model_name}}", "expr": "avg by (model_name) (vllm:kv_cache_usage_perc)"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "max": 1}}
+    }
+  ]
+}

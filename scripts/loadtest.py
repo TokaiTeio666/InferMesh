@@ -22,9 +22,12 @@ Examples:
 import argparse
 import collections
 import http.client
+import itertools
 import json
 import math
+import os
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -87,7 +90,7 @@ class PersistentClient:
     """One persistent HTTP connection owned by a single virtual user thread."""
 
     def __init__(self, host, port, base_path, api_key, model, max_tokens, stream,
-                 include_usage, ignore_eos, timeout, prompt_prefix):
+                 include_usage, ignore_eos, timeout, prompt_prefix, priority=None):
         self.host = host
         self.port = port
         self.base_path = base_path
@@ -99,6 +102,7 @@ class PersistentClient:
         self.ignore_eos = ignore_eos
         self.timeout = timeout
         self.prompt_prefix = prompt_prefix
+        self.priority = priority
         self.conn = None
 
     def close(self):
@@ -139,6 +143,8 @@ class PersistentClient:
             "Accept": "text/event-stream" if self.stream else "application/json",
             "Connection": "keep-alive",
         }
+        if self.priority is not None:
+            headers["X-InferMesh-Priority"] = str(self.priority)
 
         start = time.perf_counter()
         ttft = None
@@ -217,12 +223,25 @@ class PersistentClient:
             end = time.perf_counter()
             status = 0
             error_code = type(e).__name__
+            message = str(e)
+            if "10048" in message or "address already in use" in message.lower():
+                error_code = "connect_port_exhausted"
+            elif "10061" in message or "refused" in message.lower():
+                error_code = "connect_refused"
             self.close()
+            # Never spin on connect failures: that amplifies port exhaustion and
+            # turns a transient error into a self-inflicted outage.
+            if error_code.startswith("connect_"):
+                time.sleep(0.25)
 
         ok = status == 200 and error_code is None and (content_chunks > 0 or (tokens or 0) > 0)
         if not ok:
             # Make sure a half-consumed connection is not reused.
             self.close()
+            # Back off on rate limiting so the client does not hammer the limiter
+            # and exhaust ephemeral ports; 429 is a server-side throttle signal.
+            if status == 429:
+                time.sleep(0.2)
 
         latency_ms = (end - start) * 1000
         ttft_ms = ttft * 1000 if ttft is not None else None
@@ -247,14 +266,128 @@ class PersistentClient:
         }
 
 
-def run_level(host, port, base_path, args, concurrency, total_requests):
+def sample_resources(args, samples, deadline, lock, results):
+    """Soak mode sampler: gateway RSS, Redis lease keys, queue depth, cumulative results."""
+    if samples is None:
+        return
+    host, port, _, _ = parse_http_url(args.gw)
+    redis_host = args.redis_host
+    redis_port = args.redis_port
+    while time.perf_counter() < deadline:
+        sample = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        with lock:
+            sample["requests_so_far"] = len(results)
+            sample["errors_so_far"] = sum(1 for r in results if not r["ok"])
+        sample["gateway_rss_mb"] = gateway_rss_mb(args)
+        try:
+            sample["redis_lease_keys"] = redis_count_keys(redis_host, redis_port, args.redis_prefix + "worker:*")
+            sample["redis_queue_keys"] = redis_count_keys(redis_host, redis_port, args.redis_prefix + "queue:*")
+        except Exception as e:
+            sample["redis_error"] = str(e)[:120]
+        try:
+            status, _, raw = http("GET", args.gw.rstrip("/") + "/internal/degradation",
+                                  headers={"X-Admin-Key": args.admin_key}, timeout=3)
+            if status == 200:
+                body = json.loads(raw.decode("utf-8"))
+                sample["degradation_level"] = body.get("level")
+                sample["queue_depth"] = body.get("queueDepth")
+        except Exception:
+            pass
+        samples.append(sample)
+        time.sleep(max(1, args.sample_interval))
+
+
+def gateway_rss_mb(args):
+    """Best-effort RSS of the gateway process (same host, local mode)."""
+    try:
+        if sys.platform.startswith("win"):
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-Process java -ErrorAction SilentlyContinue | "
+                 "Where-Object { $_.Path -and $_.MainWindowTitle -eq '' } | "
+                 "Sort-Object WorkingSet64 -Descending | "
+                 "Select-Object -First 1 -ExpandProperty WorkingSet64"],
+                timeout=5, text=True).strip()
+        else:
+            out = subprocess.check_output(["ps", "-eo", "rss,comm"], timeout=5, text=True)
+            best = 0
+            for line in out.splitlines()[1:]:
+                parts = line.split(None, 1)
+                if len(parts) == 2 and "java" in parts[1]:
+                    best = max(best, int(parts[0]))
+            return round(best / 1024.0, 1) if best else None
+        return round(int(out) / (1024 * 1024), 1) if out.isdigit() else None
+    except Exception:
+        return None
+
+
+def redis_count_keys(host, port, pattern):
+    import socket
+    with socket.create_connection((host, port), timeout=2) as sock:
+        def cmd(*parts):
+            payload = f"*{len(parts)}\r\n".encode()
+            for part in parts:
+                payload += f"${len(part)}\r\n{part}\r\n".encode()
+            sock.sendall(payload)
+            return sock.recv(65536).decode("utf-8", errors="replace")
+        resp = cmd("SCAN", "0", "MATCH", pattern, "COUNT", "1000")
+        count = 0
+        for line in resp.split("\r\n"):
+            if line.startswith("*") or line.isdigit() or line == "":
+                continue
+            count += 1
+        return count
+
+
+def collect_environment(args):
+    """Environment block so capacity numbers are self-describing (docs/09 9.6)."""
+    env = {"platform": sys.platform, "python": sys.version.split()[0]}
+    try:
+        env["gpu"] = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            timeout=5, text=True).strip()
+    except Exception:
+        env["gpu"] = None
+    try:
+        env["cpu_count"] = os.cpu_count()
+        if hasattr(os, "sysconf"):
+            env["memory_gb"] = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)
+        elif sys.platform.startswith("win"):
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"],
+                timeout=8, text=True).strip()
+            env["memory_gb"] = round(int(out) / 2**30, 1) if out.isdigit() else None
+    except Exception:
+        pass
+    try:
+        env["vllm_version"] = subprocess.check_output(
+            ["docker", "exec", args.vllm_container, "python", "-c", "import vllm; print(vllm.__version__)"],
+            timeout=10, text=True).strip()
+    except Exception:
+        env["vllm_version"] = None
+    try:
+        env["scheduler"] = gateway_admin_get(args.gw, args.admin_key, "/internal/scheduler/status")
+        workers = gateway_admin_get(args.gw, args.admin_key, "/internal/workers")
+        if workers:
+            env["workers"] = [
+                {"id": w.get("id"), "model": w.get("model"), "maxConcurrency": w.get("maxConcurrency"),
+                 "queueCapacity": w.get("queueCapacity")}
+                for w in workers.get("workers", [])
+            ]
+    except Exception:
+        pass
+    return env
+
+
+def run_level(host, port, base_path, args, concurrency, total_requests, duration=0, samples=None):
     # Warm up without recording, using a few persistent clients.
     warm_clients = []
     warm_n = max(2, min(concurrency, 4))
     for i in range(warm_n):
         warm_clients.append(PersistentClient(host, port, base_path, args.api_key, args.model,
                                              min(16, args.max_tokens), args.stream, args.include_usage,
-                                             args.ignore_eos, args.timeout, "预热请求"))
+                                             args.ignore_eos, args.timeout, "预热请求", args.priority))
     try:
         threads = [threading.Thread(target=lambda c=c, i=i: c.request(100000 + i))
                    for i, c in enumerate(warm_clients)]
@@ -266,22 +399,31 @@ def run_level(host, port, base_path, args, concurrency, total_requests):
         for c in warm_clients:
             c.close()
 
-    queue = collections.deque(range(total_requests))
+    soak = duration and duration > 0
+    queue = collections.deque(range(total_requests)) if not soak else None
+    deadline = time.perf_counter() + duration if soak else None
     lock = threading.Lock()
     results = []
-    errors_started = []
+    sequence = itertools.count(1)
 
     def worker():
         client = PersistentClient(host, port, base_path, args.api_key, args.model,
                                   args.max_tokens, args.stream, args.include_usage,
-                                  args.ignore_eos, args.timeout, "压测请求")
+                                  args.ignore_eos, args.timeout, "压测请求", args.priority)
         try:
             while True:
-                with lock:
-                    if not queue:
+                if soak:
+                    if time.perf_counter() >= deadline:
                         return
-                    idx = queue.popleft()
-                results.append(client.request(idx))
+                    idx = next(sequence)
+                else:
+                    with lock:
+                        if not queue:
+                            return
+                        idx = queue.popleft()
+                result = client.request(idx)
+                with lock:
+                    results.append(result)
         finally:
             client.close()
 
@@ -289,6 +431,11 @@ def run_level(host, port, base_path, args, concurrency, total_requests):
     threads = [threading.Thread(target=worker, name=f"vu-{i}") for i in range(concurrency)]
     for t in threads:
         t.start()
+
+    if soak:
+        sampler = threading.Thread(target=sample_resources,
+                                   args=(args, samples, deadline, lock, results), daemon=True)
+        sampler.start()
     for t in threads:
         t.join()
     wall = time.perf_counter() - wall_start
@@ -305,11 +452,14 @@ def run_level(host, port, base_path, args, concurrency, total_requests):
     attempts = collections.Counter(str(r["attempt"]) for r in ok if r["attempt"])
     retried = sum(1 for r in results if r["attempt"] not in (None, "1"))
 
+    attempted = len(results)
     return {
         "concurrency": concurrency,
-        "requests": total_requests,
+        "requests": attempted,
+        "planned_requests": total_requests if not soak else None,
+        "soak_seconds": duration if soak else None,
         "success": len(ok),
-        "success_rate": round(len(ok) / total_requests, 4) if total_requests else 0,
+        "success_rate": round(len(ok) / attempted, 4) if attempted else 0,
         "statuses": dict(statuses),
         "errors": dict(error_codes),
         "wall_seconds": round(wall, 3),
@@ -340,7 +490,8 @@ def main():
     parser.add_argument("--cp", default="http://127.0.0.1:18081")
     parser.add_argument("--gw", default="http://127.0.0.1:18080")
     parser.add_argument("--admin-key", default="infermesh-admin-key")
-    parser.add_argument("--api-key", default="infermesh-local-key")
+    parser.add_argument("--api-key", default="infermesh-local-key",
+                        help="API key; use a tenant with a high enough RPM for the target rate")
     parser.add_argument("--model", default="qwen-real")
     parser.add_argument("--concurrencies", default="1,2,4,8,16",
                         help="comma separated concurrency levels")
@@ -352,6 +503,16 @@ def main():
                         help="send stream_options.include_usage (real vLLM supports it)")
     parser.add_argument("--ignore-eos", action="store_true",
                         help="send ignore_eos=true so every response has exactly max_tokens")
+    parser.add_argument("--priority", type=int, default=None,
+                        help="optional X-InferMesh-Priority for all requests")
+    parser.add_argument("--duration", type=float, default=0,
+                        help="soak mode: keep sending for N seconds at the given concurrency")
+    parser.add_argument("--sample-interval", type=float, default=30,
+                        help="soak mode: seconds between RSS/lease/queue samples")
+    parser.add_argument("--redis-host", default="127.0.0.1")
+    parser.add_argument("--redis-port", type=int, default=16380)
+    parser.add_argument("--redis-prefix", default="infermesh:")
+    parser.add_argument("--vllm-container", default="infermesh-vllm")
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--strategy", default="",
                         help="optional strategy to set before running (round-robin|least-loaded|llm-aware)")
@@ -378,9 +539,29 @@ def main():
 
     level_reports = []
     for concurrency in levels:
-        print(f"level concurrency={concurrency} requests={args.requests} max_tokens={args.max_tokens} stream={args.stream} ...",
-              flush=True)
-        report = run_level(host, port, base_path, args, concurrency, args.requests)
+        if args.duration and args.duration > 0:
+            print(f"soak concurrency={concurrency} duration={args.duration}s max_tokens={args.max_tokens} "
+                  f"stream={args.stream} ...", flush=True)
+        else:
+            print(f"level concurrency={concurrency} requests={args.requests} max_tokens={args.max_tokens} "
+                  f"stream={args.stream} ...", flush=True)
+        samples = []
+        report = run_level(host, port, base_path, args, concurrency, args.requests,
+                           duration=args.duration, samples=samples)
+        if samples:
+            report["samples"] = samples
+            rss = [s.get("gateway_rss_mb") for s in samples if s.get("gateway_rss_mb")]
+            if rss:
+                report["gateway_rss_mb_start"] = rss[0]
+                report["gateway_rss_mb_end"] = rss[-1]
+                report["gateway_rss_mb_max"] = max(rss)
+            leases = [s.get("redis_lease_keys") for s in samples if s.get("redis_lease_keys") is not None]
+            if leases:
+                report["redis_lease_keys_max"] = max(leases)
+                report["redis_lease_keys_end"] = leases[-1]
+            depths = [s.get("queue_depth") for s in samples if s.get("queue_depth") is not None]
+            if depths:
+                report["queue_depth_max"] = max(depths)
         level_reports.append(report)
         print(json.dumps(report, ensure_ascii=False))
 
@@ -397,6 +578,9 @@ def main():
         "max_tokens": args.max_tokens,
         "requests_per_level": args.requests,
         "concurrencies": levels,
+        "duration_seconds": args.duration if args.duration else None,
+        "priority": args.priority,
+        "environment": collect_environment(args),
         "strategy": (scheduler_before or {}).get("strategy"),
         "scheduler_after": (scheduler_after or {}).get("strategy"),
         "worker_count": (workers_before or {}).get("workerCount"),

@@ -1,0 +1,159 @@
+# Default values are for a development cluster WITHOUT GPUs.
+# For production: set image digests, use externalSecret, enable ingress/TLS,
+# and set gpu.enabled only on nodes with the NVIDIA device plugin.
+
+global:
+  namespace: infermesh
+  coordinationKeyPrefix: "infermesh:"
+
+image:
+  registry: infermesh
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+  # Prefer digests in production, e.g. infermesh/gateway@sha256:...
+  gateway: ""
+  controlPlane: ""
+  mockWorker: ""
+
+gateway:
+  replicas: 2
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: "2", memory: 768Mi }
+  # Longer than queue.maxWaitMs so queued owners and streams can finish.
+  terminationGracePeriodSeconds: 60
+  preStopSleepSeconds: 20
+  pdb:
+    enabled: true
+    minAvailable: 1
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+  auth:
+    # In production use an existing Secret with strong, distinct keys.
+    existingSecret: ""
+    adminKeySecretKey: admin-key
+    apiKeySecretKey: api-key
+  scheduler:
+    strategy: llm-aware
+  queue:
+    enabled: true
+    maxWaitMs: 30000
+    modelMaxDepth: 1000
+    tenantMaxDepth: 200
+  degradation:
+    enabled: true
+
+controlPlane:
+  replicas: 1
+  # V3.1: set true once Fabric8 orchestration + Lease election are enabled.
+  leaderElection:
+    enabled: false
+    leaseName: infermesh-control-plane
+  orchestrator:
+    # local = spawn mock workers in-pod (dev); kubernetes = Fabric8 (V3.1+)
+    mode: local
+  resources:
+    requests: { cpu: 250m, memory: 384Mi }
+    limits: { memory: 1Gi }
+  pdb:
+    enabled: true
+    minAvailable: 1
+  autoscaler:
+    # self = built-in Autoscaler owns replicas; keda = external ScaledObject owns them.
+    owner: self
+    enabled: true
+    waitingThresholdPerWorker: 5
+    kvCacheThreshold: 0.85
+  service:
+    type: ClusterIP
+    port: 18081
+
+worker:
+  # mock workers are used when no GPU is available; real vLLM workers are
+  # registered externally or deployed via deploy/kubernetes/40-vllm-worker.yaml.
+  enabled: false
+  image: ""
+  model: mock-model
+  replicas: 2
+  maxConcurrency: 8
+  queueCapacity: 16
+  ttftMs: 80
+  tokensPerSecond: 50
+  gpu:
+    enabled: false
+    count: 1
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { memory: 1Gi }
+
+redis:
+  # Use an external Redis (recommended) or the bundled dev deployment.
+  external:
+    enabled: false
+    host: ""
+    port: 6379
+  dev:
+    enabled: true
+    image: redis:7.2
+    persistence:
+      enabled: false
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+
+postgres:
+  external:
+    enabled: false
+    host: ""
+    port: 5432
+    database: infermesh
+    username: infermesh
+    existingSecret: ""
+    passwordSecretKey: db-password
+  dev:
+    enabled: true
+    image: postgres:16.4
+    # Dev only: emptyDir loses all state on restart.
+    persistence:
+      enabled: false
+      size: 1Gi
+    resources:
+      requests: { cpu: 250m, memory: 256Mi }
+
+ingress:
+  enabled: false
+  className: nginx
+  host: infermesh.local
+  tls:
+    enabled: false
+    secretName: infermesh-tls
+  # /admin and /internal are NOT exposed through this ingress.
+
+networkPolicy:
+  enabled: false
+  # Requires a CNI that enforces NetworkPolicy (Calico/Cilium); kindnet does not.
+
+externalSecret:
+  enabled: false
+  secretStoreName: vault-backend
+  secretStoreKind: ClusterSecretStore
+  adminKeyPath: infermesh/admin-key
+  apiKeyPath: infermesh/api-key
+  dbPasswordPath: infermesh/db-password
+
+serviceMonitor:
+  enabled: false
+  # Requires prometheus-operator CRDs.
+
+observability:
+  prometheusRules:
+    enabled: true
+  grafanaDashboards:
+    enabled: true
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001

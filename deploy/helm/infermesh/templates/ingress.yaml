@@ -1,0 +1,32 @@
+{{- if .Values.ingress.enabled }}
+# Only the OpenAI-compatible surface is exposed. /admin and /internal are NOT
+# routed here; they stay cluster-internal (or use a separate internal ingress).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: infermesh-gateway
+  namespace: {{ include "infermesh.namespace" . }}
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains";
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- if .Values.ingress.tls.enabled }}
+  tls:
+    - hosts: [{{ .Values.ingress.host | quote }}]
+      secretName: {{ .Values.ingress.tls.secretName }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: infermesh-gateway
+                port:
+                  number: 18080
+{{- end }}

@@ -2,6 +2,8 @@ package io.infermesh.gateway.auth;
 
 import io.infermesh.gateway.ratelimit.RateLimitService;
 import io.infermesh.gateway.support.ErrorResponses;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpHeaders;
@@ -26,10 +28,13 @@ public class ApiKeyAuthWebFilter implements WebFilter {
 
     private final ApiKeyRegistry apiKeyRegistry;
     private final RateLimitService rateLimitService;
+    private final MeterRegistry meterRegistry;
 
-    public ApiKeyAuthWebFilter(ApiKeyRegistry apiKeyRegistry, RateLimitService rateLimitService) {
+    public ApiKeyAuthWebFilter(ApiKeyRegistry apiKeyRegistry, RateLimitService rateLimitService,
+                               MeterRegistry meterRegistry) {
         this.apiKeyRegistry = apiKeyRegistry;
         this.rateLimitService = rateLimitService;
+        this.meterRegistry = meterRegistry;
     }
 
     @Override
@@ -55,6 +60,13 @@ public class ApiKeyAuthWebFilter implements WebFilter {
         if (path.startsWith("/v1")) {
             Optional<ApiKeyRegistry.KeyInfo> keyInfo = apiKeyRegistry.authenticate(presentedKey);
             if (keyInfo.isEmpty()) {
+                Counter.builder("infermesh_request_outcome_total")
+                        .tag("model", "unknown")
+                        .tag("priority", "unknown")
+                        .tag("status_class", "4xx")
+                        .tag("platform_reject", "false")
+                        .register(meterRegistry)
+                        .increment();
                 return ErrorResponses.write(exchange, HttpStatus.UNAUTHORIZED,
                         "authentication_error",
                         "Missing or invalid API key. Pass 'Authorization: Bearer <key>' or 'x-api-key'.",
@@ -72,6 +84,13 @@ public class ApiKeyAuthWebFilter implements WebFilter {
                         exchange.getResponse().getHeaders().set("X-RateLimit-Remaining",
                                 String.valueOf(Math.max(result.remaining(), 0)));
                         if (!result.allowed()) {
+                            Counter.builder("infermesh_request_outcome_total")
+                                    .tag("model", "unknown")
+                                    .tag("priority", "unknown")
+                                    .tag("status_class", "4xx")
+                                    .tag("platform_reject", "false")
+                                    .register(meterRegistry)
+                                    .increment();
                             exchange.getResponse().getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
                             return ErrorResponses.write(exchange, HttpStatus.TOO_MANY_REQUESTS,
                                     "rate_limit_exceeded",

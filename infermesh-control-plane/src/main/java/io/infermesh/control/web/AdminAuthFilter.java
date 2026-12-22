@@ -41,7 +41,8 @@ public class AdminAuthFilter extends OncePerRequestFilter {
         }
         String adminKey = properties.getAdminKey();
         if (adminKey == null || adminKey.isBlank()) {
-            filterChain.doFilter(request, response);
+            // Fail closed: a blank admin key must never silently disable admin auth.
+            writeUnauthorized(response, "Admin key is not configured; refusing all admin requests");
             return;
         }
         String presented = request.getHeader("X-Admin-Key");
@@ -51,16 +52,21 @@ public class AdminAuthFilter extends OncePerRequestFilter {
                 presented = authorization.substring(7).trim();
             }
         }
-        if (adminKey.equals(presented)) {
+        if (presented != null && constantTimeEquals(adminKey, presented)) {
             filterChain.doFilter(request, response);
             return;
         }
 
+        writeUnauthorized(response,
+                "Invalid or missing admin key. Pass 'X-Admin-Key: <key>' or 'Authorization: Bearer <key>'.");
+    }
+
+    private void writeUnauthorized(HttpServletResponse response, String message) throws IOException {
         response.setStatus(HttpStatus.UNAUTHORIZED.value());
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
         Map<String, Object> error = new LinkedHashMap<>();
-        error.put("message", "Invalid or missing admin key. Pass 'X-Admin-Key: <key>' or 'Authorization: Bearer <key>'.");
+        error.put("message", message);
         error.put("type", "authentication_error");
         error.put("param", null);
         error.put("code", "invalid_admin_key");
@@ -69,12 +75,19 @@ public class AdminAuthFilter extends OncePerRequestFilter {
         response.getWriter().write(objectMapper.writeValueAsString(body));
     }
 
+    private static boolean constantTimeEquals(String expected, String presented) {
+        byte[] a = expected.getBytes(StandardCharsets.UTF_8);
+        byte[] b = presented.getBytes(StandardCharsets.UTF_8);
+        return java.security.MessageDigest.isEqual(a, b);
+    }
+
     private boolean isPublic(String path) {
         return path.equals("/")
                 || path.equals("/index.html")
                 || path.equals("/favicon.ico")
                 || path.equals("/error")
                 || path.startsWith("/assets/")
-                || path.startsWith("/actuator/");
+                || path.startsWith("/actuator/health")
+                || path.startsWith("/actuator/info");
     }
 }

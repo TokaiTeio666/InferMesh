@@ -68,7 +68,18 @@ public class ApiKeyRegistry {
             return true;
         }
         String adminKey = properties.getAuth().getAdminKey();
-        return adminKey != null && !adminKey.isBlank() && adminKey.equals(key);
+        if (adminKey == null || adminKey.isBlank() || key == null) {
+            return false;
+        }
+        return java.security.MessageDigest.isEqual(
+                adminKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                key.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /** Fail closed when auth is enabled but no admin key is configured. */
+    public boolean adminAuthConfigured() {
+        return !authEnabled() || (properties.getAuth().getAdminKey() != null
+                && !properties.getAuth().getAdminKey().isBlank());
     }
 
     private static int clampPriority(int priority) {

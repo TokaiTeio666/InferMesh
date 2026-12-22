@@ -1,11 +1,16 @@
 server:
   port: 18080
+  # Let in-flight SSE streams finish on rollout/scale-in. Queue owners get up to
+  # queue.max-wait-ms; set terminationGracePeriodSeconds accordingly in K8s.
+  shutdown: graceful
 
 spring:
   application:
     name: infermesh-gateway
   main:
     banner-mode: "off"
+  lifecycle:
+    timeout-per-shutdown-phase: 45s
   codec:
     max-in-memory-size: 16MB
   data:
@@ -22,7 +27,17 @@ management:
         include: health,info,prometheus
   endpoint:
     health:
-      show-details: always
+      show-details: when-authorized
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: ping
+        # Redis drives registry/leases/queue; readiness surfaces its state.
+        # A gateway may still serve in local-fallback mode, so it stays Ready
+        # but exposes the degraded condition through metrics and this group.
+        readiness:
+          include: ping,diskSpace
   health:
     redis:
       enabled: false
@@ -48,6 +63,14 @@ infermesh:
         max-inflight: 4
         default-priority: 1
         allowed-priorities: [0, 1]
+      # Dedicated benchmark tenant: high RPM so soak/load tests measure the
+      # scheduler instead of the rate limiter. Disable in production.
+      - key: ${INFERMESH_BENCH_API_KEY:infermesh-bench-key}
+        tenant: bench
+        rpm: 100000
+        max-inflight: 256
+        default-priority: 1
+        allowed-priorities: [0, 1, 2, 3]
   limits:
     enabled: true
     tenant:
@@ -75,9 +98,11 @@ infermesh:
     exit-windows: 4
     queue-depth-threshold: 500
     ttft-slo-ms: 1500
+  coordination:
+    key-prefix: ${INFERMESH_COORDINATION_KEY_PREFIX:infermesh:}
   redis:
     enabled: ${INFERMESH_REDIS_ENABLED:true}
-    key-prefix: "infermesh:"
+    key-prefix: ${INFERMESH_COORDINATION_KEY_PREFIX:infermesh:}
     registry-key: "infermesh:registry:workers"
     registry-refresh-ms: 2000
     inflight-refresh-ms: 500

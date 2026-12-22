@@ -1,0 +1,11 @@
+apiVersion: v2
+name: infermesh
+description: InferMesh — distributed LLM serving platform (gateway, control plane, worker orchestration)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - llm
+  - vllm
+  - inference
+  - scheduling

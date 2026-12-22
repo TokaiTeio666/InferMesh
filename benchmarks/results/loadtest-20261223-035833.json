@@ -1,0 +1,87 @@
+{
+  "timestamp": "2026-12-23T03:58:33+0800",
+  "label": "tw-probe",
+  "notes": "",
+  "model": "soak-bench",
+  "gateway": "http://127.0.0.1:18080",
+  "stream": true,
+  "include_usage": false,
+  "ignore_eos": false,
+  "max_tokens": 12,
+  "requests_per_level": 32,
+  "concurrencies": [
+    16
+  ],
+  "duration_seconds": 30.0,
+  "priority": null,
+  "environment": {
+    "platform": "win32",
+    "python": "3.12.10",
+    "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU, 8188 MiB",
+    "cpu_count": 28,
+    "memory_gb": 31.7,
+    "vllm_version": null,
+    "scheduler": null
+  },
+  "strategy": "llm-aware",
+  "scheduler_after": null,
+  "worker_count": 5,
+  "levels": [
+    {
+      "concurrency": 16,
+      "requests": 12611,
+      "planned_requests": null,
+      "soak_seconds": 30.0,
+      "success": 896,
+      "success_rate": 0.071,
+      "statuses": {
+        "200": 896,
+        "429": 11244,
+        "0": 471
+      },
+      "errors": {
+        "rate_limit_exceeded": 11244,
+        "connect_port_exhausted": 471
+      },
+      "wall_seconds": 30.236,
+      "request_throughput": 29.633,
+      "token_throughput": 355.6,
+      "output_tokens_total": 10752,
+      "usage_tokens_total": null,
+      "ttft_ms_p50": 92.35,
+      "ttft_ms_p95": 94.36,
+      "ttft_ms_p99": 105.46,
+      "ttft_ms_avg": 110.59,
+      "latency_ms_p50": 323.38,
+      "latency_ms_p95": 327.21,
+      "latency_ms_p99": 334.84,
+      "latency_ms_avg": 341.42,
+      "tpot_ms_p50": 20.98,
+      "tpot_ms_p95": 21.2,
+      "worker_distribution": {
+        "dep-c433c5ea-w1": 425,
+        "dep-c433c5ea-w0": 471
+      },
+      "worker_load_cv": 0.0513,
+      "attempts": {
+        "1": 896
+      },
+      "retried_requests": 0,
+      "samples": [
+        {
+          "timestamp": "2026-12-23T03:58:02+0800",
+          "requests_so_far": 0,
+          "errors_so_far": 0,
+          "gateway_rss_mb": 508.2,
+          "redis_lease_keys": 5,
+          "redis_queue_keys": 25
+        }
+      ],
+      "gateway_rss_mb_start": 508.2,
+      "gateway_rss_mb_end": 508.2,
+      "gateway_rss_mb_max": 508.2,
+      "redis_lease_keys_max": 5,
+      "redis_lease_keys_end": 5
+    }
+  ]
+}

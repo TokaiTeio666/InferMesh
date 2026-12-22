@@ -30,8 +30,23 @@ spec:
     spec:
       containers:
         - name: vllm
-          image: vllm/vllm-openai:latest
+          # Pin the exact release used for validation (vLLM 0.x line); never :latest.
+          image: vllm/vllm-openai:0.35.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            # Worker identity comes from the Pod, so every replica is distinct.
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           args:
             - "--model"
             - "Qwen/Qwen2.5-0.5B-Instruct"
@@ -69,7 +84,8 @@ spec:
               port: 8000
             periodSeconds: 10
             failureThreshold: 3
-          terminationGracePeriodSeconds: 120
+      # Must be a pod-level field (not under the container).
+      terminationGracePeriodSeconds: 120
 ---
 apiVersion: v1
 kind: Service

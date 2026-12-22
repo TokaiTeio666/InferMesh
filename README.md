@@ -170,6 +170,7 @@ vLLM 0.35.0 + Qwen2.5-0.5B-Instruct，RTX 4070 Laptop 8GB，两个真实副本�
 | [15 · 配置参考](docs/15-configuration.md) | 所有配置项、默认值、环境变量、端口与凭据 |
 | [16 · 运维手册](docs/16-operations.md) | 部署形态、真实 vLLM 接入、监控指标/PromQL、故障排查、安全与升级 |
 | [17 · 架构决策记录（ADR）](docs/17-adr.md) | 关键技术取舍（WebFlux 网关、Redis ZSET 租约、本地编排、熔断/Autoscaler 等） |
+| [18 · V2 技术方案：分布式请求调度](docs/18-v2-distributed-scheduling.md) | 多实例负载均衡、请求优先级、动态队列、并发限制、故障剔除、熔断降级、GPU 显存/队列路由的技术方案与选型 |
 | [术语表](docs/glossary.md) | TTFT、TPOT、KV Cache、EPP 等术语 |
 
 ## 项目结构

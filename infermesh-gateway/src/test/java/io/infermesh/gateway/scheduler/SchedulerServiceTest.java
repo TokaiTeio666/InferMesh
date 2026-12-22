@@ -6,7 +6,9 @@ import io.infermesh.gateway.circuit.WorkerCircuitBreakerService;
 import io.infermesh.gateway.config.GatewayProperties;
 import io.infermesh.gateway.metrics.WorkerMetricsService;
 import io.infermesh.gateway.registry.WorkerRegistryService;
+import io.infermesh.gateway.admission.AdmissionContext;
 import io.infermesh.gateway.reservation.ReservationService;
+import io.infermesh.gateway.reservation.ReservationService.ReservationResult;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -59,7 +62,8 @@ class SchedulerServiceTest {
         when(registry.all()).thenReturn(List.of(workerA, workerB));
         when(metrics.snapshot(anyString())).thenReturn(Optional.empty());
         when(reservations.inflight(anyString())).thenReturn(0);
-        when(reservations.reserve(anyString(), anyString(), anyInt())).thenReturn(Mono.just(true));
+        when(reservations.reserve(any(AdmissionContext.class), anyString(), anyInt()))
+                .thenReturn(Mono.just(ReservationResult.ok()));
         when(circuit.isBlocked(anyString())).thenReturn(false);
     }
 
@@ -83,7 +87,7 @@ class SchedulerServiceTest {
         // Q=12/16=0.75, R=8/8=1.0, K=0.90, T=min(1,2/2)=1.0
         // default weights: .20*.75 + .15*1 + .20*.9 + .45*1 = 0.93
         assertEquals(0.93, evalA.score().score(), 0.0001);
-        verify(reservations).reserve(eq("worker-b"), eq("req-1"), eq(8));
+        verify(reservations).reserve(any(AdmissionContext.class), eq("worker-b"), eq(8));
     }
 
     @Test
@@ -149,8 +153,10 @@ class SchedulerServiceTest {
         snapshots(
                 new WorkerMetricsSnapshot(1, 0, 0.10, 0.1, 0.02, true, now),
                 new WorkerMetricsSnapshot(1, 0, 0.10, 0.1, 0.02, true, now));
-        when(reservations.reserve(eq("worker-a"), eq("req-1"), anyInt())).thenReturn(Mono.just(false));
-        when(reservations.reserve(eq("worker-b"), eq("req-1"), anyInt())).thenReturn(Mono.just(true));
+        when(reservations.reserve(any(AdmissionContext.class), eq("worker-a"), anyInt()))
+                .thenReturn(Mono.just(ReservationResult.failed("WORKER_FULL")));
+        when(reservations.reserve(any(AdmissionContext.class), eq("worker-b"), anyInt()))
+                .thenReturn(Mono.just(ReservationResult.ok()));
 
         SchedulingDecision decision = scheduler.schedule("qwen-7b", "req-1", Set.of()).block();
         assertEquals("worker-b", decision.worker().id());
@@ -204,7 +210,8 @@ class SchedulerServiceTest {
         snapshots(
                 new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now),
                 new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now));
-        when(reservations.reserve(anyString(), anyString(), anyInt())).thenReturn(Mono.just(false));
+        when(reservations.reserve(any(AdmissionContext.class), anyString(), anyInt()))
+                .thenReturn(Mono.just(ReservationResult.failed("WORKER_FULL")));
         NoAvailableWorkerException error = assertThrows(NoAvailableWorkerException.class,
                 () -> scheduler.schedule("qwen-7b", "req-1", Set.of()).block());
         assertTrue(error.capacityExhausted());
@@ -214,5 +221,49 @@ class SchedulerServiceTest {
         NoAvailableWorkerException filtered = assertThrows(NoAvailableWorkerException.class,
                 () -> scheduler.schedule("qwen-7b", "req-2", Set.of()).block());
         assertFalse(filtered.capacityExhausted());
+    }
+
+    @Test
+    void freshIdleWorkerIsPreferredOverStaleOrMissingMetricsWorker() {
+        WorkerMetricsSnapshot stale = new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now - 100_000);
+        WorkerMetricsSnapshot fresh = new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now);
+        snapshots(stale, fresh);
+        SchedulingDecision decision = scheduler.schedule("qwen-7b", "req-1", Set.of()).block();
+        assertEquals("worker-b", decision.worker().id());
+        assertFalse(decision.staleMetrics());
+
+        WorkerMetricsSnapshot missingState = new WorkerMetricsSnapshot(
+                0, 0, 0.05, 0.0, 0.0, true, now,
+                io.infermesh.common.MetricState.MISSING, 0.0, 0L, 0.0, 0L, false);
+        snapshots(missingState, fresh);
+        SchedulingDecision second = scheduler.schedule("qwen-7b", "req-2", Set.of()).block();
+        assertEquals("worker-b", second.worker().id());
+        CandidateEvaluation evalA = scheduler.evaluate("qwen-7b").stream()
+                .filter(e -> e.worker().id().equals("worker-a")).findFirst().orElseThrow();
+        assertTrue(evalA.score().staleMetrics());
+        assertTrue(evalA.score().score() >= 0.5);
+    }
+
+    @Test
+    void reservationExhaustionTriesEveryEligibleCandidate() {
+        List<WorkerRegistration> workers = new java.util.ArrayList<>();
+        for (String id : List.of("worker-a", "worker-b", "worker-c", "worker-d")) {
+            workers.add(new WorkerRegistration(id, "http://" + id, "qwen-7b", "v1", "dep",
+                    "READY", 8, 16, true, "local", now));
+        }
+        when(registry.candidatesForModel("qwen-7b")).thenReturn(workers);
+        when(registry.all()).thenReturn(workers);
+        for (WorkerRegistration w : workers) {
+            when(metrics.snapshot(w.id())).thenReturn(Optional.of(
+                    new WorkerMetricsSnapshot(0, 0, 0.05, 0.0, 0.0, true, now)));
+        }
+        when(reservations.reserve(any(AdmissionContext.class), anyString(), anyInt())).thenAnswer(invocation -> {
+            String id = invocation.getArgument(1);
+            return Mono.just("worker-d".equals(id)
+                    ? ReservationResult.ok() : ReservationResult.failed("WORKER_FULL"));
+        });
+        SchedulingDecision decision = scheduler.schedule("qwen-7b", "req-1", Set.of()).block();
+        assertEquals("worker-d", decision.worker().id());
+        assertTrue(decision.attempt() >= 1 && decision.attempt() <= 4);
     }
 }

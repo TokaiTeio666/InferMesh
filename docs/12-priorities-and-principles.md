@@ -68,7 +68,7 @@
 - [x] 确定工程结构（Maven 多模块：common / gateway / control-plane / mock-worker）。
 - [x] 准备本地开发环境：脚本启动 Redis / PostgreSQL，Docker Compose 提供完整开发栈。
 - [x] 阶段一：实现 `/v1/chat/completions` 代理与 SSE 流式透传、API Key 认证。
-- [x] 阶段一：完成端到端冒烟测试与端到端验证（当前 58 项检查）。
+- [x] 阶段一：完成端到端冒烟测试与端到端验证（当前 68 项检查）。
 - [x] 阶段二：接入多 Worker 管理与健康检查，实现 Round Robin 与 Least Loaded。
 - [x] 阶段三：实现指标采集、Filter–Score–Pick、Redis 租约并发预占，并完成第一组对比实验。
 - [x] 阶段四（本地部分）：实现管理 API、本地编排器、Worker 自动注册与对账。
@@ -78,3 +78,4 @@
 - [ ] 阶段六：按需推进 Prefix Cache 感知、预热、多租户公平调度等进阶主题。
 - [x] 汇总两轮实测数据（Mock 调度对比 + 真实 vLLM 两副本多并发档位/稳定性压测 + A/B 改进），结果见 [09 · 测试与性能实验](09-testing.md) 9.9 / 9.10。
 - [ ] 补充多 GPU 真实调度对比与完整简历实验结果。
+

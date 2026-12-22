@@ -73,6 +73,9 @@ java -jar infermesh-gateway/target/infermesh-gateway-0.1.0-SNAPSHOT.jar `
 | `infermesh.auth.api-keys[].key` | `infermesh-local-key` | `INFERMESH_API_KEY`（仅第一项） | API Key |
 | `infermesh.auth.api-keys[].tenant` | `demo` | — | 租户名（限流维度） |
 | `infermesh.auth.api-keys[].rpm` | `600` | — | 每租户每分钟请求上限；≤0 时取 `rate-limit.default-rpm` |
+| `infermesh.auth.api-keys[].max-inflight` | `0`（用 `limits.tenant.default-max-inflight`） | — | 租户在途并发上限；示例 demo=16、burst=4 |
+| `infermesh.auth.api-keys[].default-priority` | `1` | — | 租户默认优先级（P0=0 … P3=3） |
+| `infermesh.auth.api-keys[].allowed-priorities` | `[0,1,2,3]` | — | 租户允许通过 `X-InferMesh-Priority` 提交的优先级集合；越权回退默认优先级 |
 
 ### Redis 与 Worker 注册
 
@@ -113,7 +116,7 @@ infermesh:
 | `infermesh.scheduler.ttft-weight` | `0.45` | — | TTFT 压力权重 `T`（由 0.15 调整，提高慢副本规避能力） |
 | `infermesh.scheduler.max-kv-cache-usage` | `0.95` | — | LLM-aware 过滤阈值；超过则 `FILTERED_KV_SATURATED` |
 | `infermesh.scheduler.ttft-target-seconds` | `2.0` | — | 归一化 `T = min(1, avgTtft / target)` 的目标值 |
-| `infermesh.scheduler.max-pick-attempts` | `3` | — | 预占冲突时最多尝试的候选 Worker 数 |
+| `infermesh.scheduler.max-pick-attempts` | `0` | — | 预占冲突时最多尝试的候选 Worker 数；`<=0` 遍历全部合格候选（V2 修复 top-N 截断导致误判容量耗尽） |
 | `infermesh.scheduler.tie-break-epsilon` | `0.01` | `INFERMESH_SCHEDULER_TIE_EPSILON` | LLM-aware 近等分候选轮转阈值；`0` 关闭近等分轮转 |
 
 ### 指标采集
@@ -121,8 +124,10 @@ infermesh:
 | 属性 | 默认值 | 说明 |
 | --- | --- | --- |
 | `infermesh.metrics.scrape-interval-ms` | `2000` | 周期抓取各 Worker `/health` 与 `/metrics` 的间隔 |
-| `infermesh.metrics.stale-after-ms` | `10000` | 指标超过该时长视为过期，LLM-aware 进入基于虚拟并发的降级评分 |
+| `infermesh.metrics.stale-after-ms` | `10000` | 指标超过该时长视为过期；过期/MISSING 不再当空闲，评分加 `stale-penalty` |
 | `infermesh.metrics.scrape-timeout-ms` | `1500` | 单次抓取超时 |
+| `infermesh.metrics.ewma-alpha` | `0.2` | 由直方图增量计算近期 TTFT/TPOT 的 EWMA 系数 |
+| `infermesh.metrics.stale-penalty` | `0.5` | 指标 MISSING/PARSE_ERROR/STALE 时的评分惩罚，确保新鲜空闲 Worker 优先 |
 
 ### 并发租约预占
 
@@ -130,8 +135,34 @@ infermesh:
 | --- | --- | --- |
 | `infermesh.reservation.enabled` | `true` | 关闭后不预占并发额度（仅调试用） |
 | `infermesh.reservation.default-max-concurrency` | `16` | Worker 未配置并发上限时使用 |
-| `infermesh.reservation.lease-ttl-ms` | `120000` | 单次租约 TTL（应大于最长请求耗时）；ZSET 键 TTL = TTL + 5s |
-| `infermesh.reservation.local-fallback-enabled` | `true` | Redis 不可用时回退本地租约表；`false` 表示 fail-closed |
+| `infermesh.reservation.lease-ttl-ms` | `120000` | 租约 TTL；长请求运行期间每 TTL/3 自动续租；ZSET 键 TTL = TTL + 5s |
+| `infermesh.reservation.local-fallback-enabled` | `true` | Redis 不可用时回退本地分层租约表；`false` 表示 fail-closed |
+| `infermesh.limits.enabled` | `true` | 是否启用分层并发限制（租户/模型/Worker + 高优保留） |
+| `infermesh.limits.tenant.default-max-inflight` | `16` | 租户默认在途并发上限（API Key 可覆盖） |
+| `infermesh.limits.model.default-max-inflight` | `32` | 模型默认在途并发上限 |
+| `infermesh.limits.worker.headroom-ratio` | `0.10` | P0/P1 保留比例：`effectiveMax>=2` 时 `reserve=max(1,ceil(max*ratio))`，P2/P3 上限为 `max-reserve` |
+
+### 队列与优先级
+
+| 属性 | 默认值 | 说明 |
+| --- | --- | --- |
+| `infermesh.queue.enabled` | `true` | 容量满时进入 Redis 全局优先队列；关闭时回退 `proxy.capacity-wait-ms` 轮询 |
+| `infermesh.queue.model-max-depth` | `1000` | 每模型队列总深度上限（超限 `queue_full`） |
+| `infermesh.queue.tenant-max-depth` | `200` | 每租户队列深度上限 |
+| `infermesh.queue.max-wait-ms` | `30000` | 单请求最大排队时间（超限 `queue_timeout` 并取消） |
+| `infermesh.queue.dispatch-interval-ms` | `25` | Leader Dispatcher 调度周期 |
+| `infermesh.queue.dispatch-batch-size` | `16` | 每轮每模型最多准入请求数 |
+| `infermesh.queue.lookahead` | `8` | 每优先级候选窗口；内部按租户轮转避免单租户洪泛队头阻塞 |
+| `infermesh.queue.poll-interval-ms` | `50` | Owner 轮询准入 meta 的间隔 |
+| `infermesh.queue.leader-ttl-ms` | `1000` | Leader 选主 TTL（CAS 续期） |
+| `infermesh.queue.aging-step-ms` | `6000` | 队列等待每满该时长有效优先级提升 1 级（最多 `max-aging-steps`；不授予 headroom） |
+| `infermesh.queue.max-aging-steps` | `2` | 老化最多提升级数 |
+| `infermesh.queue.heartbeat-interval-ms` | `5000`（`@Scheduled` 默认） | Owner 心跳刷新间隔（alive TTL 15s） |
+| `infermesh.degradation.enabled` | `true` | 启用 L0–L3 降级评估 |
+| `infermesh.degradation.evaluation-interval-ms` | `5000` | 降级评估周期 |
+| `infermesh.degradation.enter-windows` / `exit-windows` | `2` / `4` | 进入/退出迟滞窗口数 |
+| `infermesh.degradation.queue-depth-threshold` | `500` | 队列深度 L1 阈值（>2× 触发 L2） |
+| `infermesh.degradation.ttft-slo-ms` | `1500` | EWMA TTFT 平均 SLO 阈值（触发 L1） |
 
 ### 代理、超时与重试
 
@@ -143,7 +174,7 @@ infermesh:
 | `infermesh.proxy.stream-idle-timeout-ms` | `60000` | 流式首帧后的帧间空闲超时 |
 | `infermesh.proxy.total-timeout-ms` | `300000` | 非流式总超时 / 建立流式前的总超时 |
 | `infermesh.proxy.max-retries` | `2` | 失败后的最大重试次数（总尝试数 = 1 + max-retries）；仅限首 Token 前失败 |
-| `infermesh.proxy.capacity-wait-ms` | `3000` | 合格 Worker 的并发租约已满时，最多等待槽位的时长；`0` 表示立即返回 503 |
+| `infermesh.proxy.capacity-wait-ms` | `3000` | 队列关闭时容量等待上限；队列开启时由 `queue.max-wait-ms` 接管；`0` 表示立即返回 503 |
 | `infermesh.proxy.capacity-retry-interval-ms` | `50` | 容量等待期间重新调度的间隔 |
 
 ### 熔断器

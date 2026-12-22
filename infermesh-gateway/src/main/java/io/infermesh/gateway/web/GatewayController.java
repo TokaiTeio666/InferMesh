@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.infermesh.common.InferMeshHeaders;
 import io.infermesh.gateway.circuit.WorkerCircuitBreakerService;
 import io.infermesh.gateway.config.GatewayProperties;
+import io.infermesh.gateway.degradation.DegradationService;
 import io.infermesh.gateway.metrics.WorkerMetricsService;
 import io.infermesh.gateway.proxy.InferenceProxyService;
 import io.infermesh.gateway.proxy.ProxyResponse;
@@ -42,6 +43,7 @@ public class GatewayController {
     private final SchedulerService schedulerService;
     private final ReservationService reservationService;
     private final WorkerCircuitBreakerService circuitBreakerService;
+    private final DegradationService degradationService;
     private final GatewayProperties properties;
     private final long startedAtEpochSeconds = Instant.now().getEpochSecond();
 
@@ -51,6 +53,7 @@ public class GatewayController {
                              SchedulerService schedulerService,
                              ReservationService reservationService,
                              WorkerCircuitBreakerService circuitBreakerService,
+                             DegradationService degradationService,
                              GatewayProperties properties) {
         this.proxyService = proxyService;
         this.registryService = registryService;
@@ -58,6 +61,7 @@ public class GatewayController {
         this.schedulerService = schedulerService;
         this.reservationService = reservationService;
         this.circuitBreakerService = circuitBreakerService;
+        this.degradationService = degradationService;
         this.properties = properties;
     }
 
@@ -72,13 +76,65 @@ public class GatewayController {
     }
 
     private Mono<Void> proxy(ServerWebExchange exchange, Mono<JsonNode> bodyMono, String path) {
-        String requestId = resolveRequestId(exchange);
+        // Internal coordination id is always server generated; client headers are
+        // kept only for tracing so two clients reusing an id cannot collide in
+        // Redis leases/queue keys.
+        String requestId = "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
+        String clientRequestId = resolveClientRequestId(exchange);
         exchange.getAttributes().put("infermesh.requestId", requestId);
+
+        io.infermesh.gateway.auth.ApiKeyRegistry.KeyInfo policy =
+                exchange.getAttribute(io.infermesh.gateway.auth.RequestAttributes.POLICY);
+        String tenant = policy != null ? policy.tenant() : "anonymous";
+        int tenantMaxInflight = policy != null ? policy.maxInflight() : 0;
+        int defaultPriority = policy != null ? policy.defaultPriority() : 1;
+        int priority = resolvePriority(exchange, policy, defaultPriority);
+
         return bodyMono
                 .defaultIfEmpty(com.fasterxml.jackson.databind.node.MissingNode.getInstance())
-                .flatMap(body -> proxyService.execute(path, body, requestId,
-                        exchange.getResponse().bufferFactory()))
+                .flatMap(body -> proxyService.execute(path, body, requestId, tenant, priority,
+                        tenantMaxInflight, clientRequestId, exchange.getResponse().bufferFactory()))
                 .flatMap(result -> writeResult(exchange, result, requestId));
+    }
+
+    private int resolvePriority(ServerWebExchange exchange,
+                                io.infermesh.gateway.auth.ApiKeyRegistry.KeyInfo policy,
+                                int defaultPriority) {
+        String raw = exchange.getRequest().getHeaders().getFirst(InferMeshHeaders.PRIORITY);
+        if (raw == null || raw.isBlank()) {
+            return defaultPriority;
+        }
+        int parsed;
+        String normalized = raw.trim().toLowerCase();
+        switch (normalized) {
+            case "critical", "p0" -> parsed = 0;
+            case "high", "p1" -> parsed = 1;
+            case "normal", "medium" -> parsed = 1;
+            case "low", "batch", "p2" -> parsed = 2;
+            case "bulk", "best-effort", "p3" -> parsed = 3;
+            default -> {
+                try {
+                    parsed = Integer.parseInt(normalized);
+                } catch (NumberFormatException e) {
+                    parsed = defaultPriority;
+                }
+            }
+        }
+        if (parsed < 0 || parsed > 3) {
+            parsed = defaultPriority;
+        }
+        if (policy != null && !policy.allowsPriority(parsed)) {
+            return defaultPriority;
+        }
+        return parsed;
+    }
+
+    private String resolveClientRequestId(ServerWebExchange exchange) {
+        String header = exchange.getRequest().getHeaders().getFirst(InferMeshHeaders.REQUEST_ID);
+        if (header == null || header.isBlank()) {
+            header = exchange.getRequest().getHeaders().getFirst("X-Request-Id");
+        }
+        return header == null || header.isBlank() ? null : header.trim();
     }
 
     private Mono<Void> writeResult(ServerWebExchange exchange, ProxyResponse result, String requestId) {
@@ -100,13 +156,6 @@ public class GatewayController {
     }
 
     private String resolveRequestId(ServerWebExchange exchange) {
-        String header = exchange.getRequest().getHeaders().getFirst(InferMeshHeaders.REQUEST_ID);
-        if (header == null || header.isBlank()) {
-            header = exchange.getRequest().getHeaders().getFirst("X-Request-Id");
-        }
-        if (header != null && !header.isBlank()) {
-            return header.trim();
-        }
         return "req-" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
     }
 
@@ -162,6 +211,9 @@ public class GatewayController {
             item.put("score", evaluation.score());
             Optional<WorkerMetricsSnapshot> snapshot = metricsService.snapshot(evaluation.worker().id());
             item.put("metricsAvailable", snapshot.map(WorkerMetricsSnapshot::available).orElse(null));
+            item.put("metricState", snapshot.map(s -> s.metricState().name()).orElse(null));
+            item.put("ewmaTtftMs", metricsService.ewmaTtftSeconds(evaluation.worker().id())
+                    .map(v -> Math.round(v * 1000.0)).orElse(null));
             WorkerCircuitBreakerService.CircuitSnapshot circuit =
                     circuitBreakerService.snapshot(evaluation.worker().id());
             item.put("circuitState", circuit.state().name());
@@ -231,5 +283,38 @@ public class GatewayController {
         body.put("workerId", workerId);
         body.put("circuitState", circuitBreakerService.snapshot(workerId).state().name());
         return Mono.just(body);
+    }
+
+    @GetMapping("/internal/degradation")
+    public Mono<Map<String, Object>> degradation() {
+        return Mono.just(degradationService.status());
+    }
+
+    @PostMapping("/internal/degradation/override")
+    public Mono<Map<String, Object>> overrideDegradation(
+            @RequestParam(value = "level", required = false) Integer levelParam,
+            @RequestParam(value = "ttlMs", required = false, defaultValue = "60000") long ttlMs,
+            @RequestBody(required = false) Map<String, Object> body) {
+        Integer level = levelParam;
+        if (level == null && body != null && body.get("level") != null) {
+            level = Integer.parseInt(String.valueOf(body.get("level")));
+        }
+        if (level == null) {
+            Map<String, Object> error = new LinkedHashMap<>();
+            error.put("error", "level is required (0-3)");
+            return Mono.just(error);
+        }
+        long ttl = ttlMs;
+        if (body != null && body.get("ttlMs") != null) {
+            ttl = Long.parseLong(String.valueOf(body.get("ttlMs")));
+        }
+        degradationService.setManual(level, ttl);
+        return Mono.just(degradationService.status());
+    }
+
+    @PostMapping("/internal/degradation/clear")
+    public Mono<Map<String, Object>> clearDegradationOverride() {
+        degradationService.clearManual();
+        return Mono.just(degradationService.status());
     }
 }

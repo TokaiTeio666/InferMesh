@@ -7,7 +7,7 @@
 
 | 形态 | 适用场景 | 启动方式 | 验证程度 |
 | --- | --- | --- | --- |
-| 本机脚本（推荐开发/演示） | 本机 Java + Docker 基础设施，控制面以本地进程编排器管理 Mock Worker | `scripts/start-local.ps1` | 已完整实测（24 单测 + 58 项端到端） |
+| 本机脚本（推荐开发/演示） | 本机 Java + Docker 基础设施，控制面以本地进程编排器管理 Mock Worker | `scripts/start-local.ps1` | 已完整实测（37 单测 + 68 项端到端） |
 | Docker Compose | 单机容器化演示栈；控制面容器内启动 Mock Worker 子进程 | `scripts/build.ps1 -SkipTests` 后 `docker compose -f deploy/docker-compose.yml up -d --build` | 核心服务已实测；Prometheus/Grafana 配置已校验 |
 | Kubernetes（演示栈） | 集群内运行控制面/网关 + Mock Worker；用于验证对账与 API | `deploy/kubernetes/` | 清单已提供；当前开发机无 K8s 集群，未做集群内实测 |
 | Kubernetes + 真实 vLLM | GPU 集群，vLLM Worker 为独立 Pod/Service，通过 `/admin/workers` 注册 | `deploy/kubernetes/40-vllm-worker.yaml` + 注册命令 | 真实 vLLM 在 Docker 下单机已实测；K8s 清单待集群验证 |
@@ -167,8 +167,17 @@ Prometheus 配置中的 Mock Worker 目标覆盖 `19001–19005`；Worker 更多
 | `infermesh_stream_interrupted_total` | Counter | `worker` | 已开始流式后中断次数 |
 | `infermesh_circuit_transitions_total` | Counter | `state` | 熔断状态迁移次数 |
 | `infermesh_rate_limit_decisions_total` | Counter | `tenant`, `result`, `fallback` | 限流放行/拒绝 |
-| `infermesh_capacity_wait_total` | Counter | — | 因合格 Worker 并发租约已满而进入容量等待的调度次数 |
+| `infermesh_capacity_wait_total` | Counter | — | 因合格 Worker 并发租约已满而进入容量等待的调度次数（队列关闭回退路径） |
 | `infermesh_capacity_wait_exhausted_total` | Counter | — | 容量等待超过 `capacity-wait-ms` 后仍无槽位并返回 503 的次数 |
+| `infermesh_queue_enqueued_total` | Counter | `result` | 入队结果计数 |
+| `infermesh_queue_admitted_total` | Counter | `model` | 队列准入成功次数 |
+| `infermesh_queue_rejected_total` | Counter | `reason` | `queue_full`/`tenant_queue_full`/`duplicate` 等拒绝 |
+| `infermesh_queue_timeout_total` | Counter | `model` | 排队超时次数 |
+| `infermesh_queue_expired_total` | Counter | `model` | Expiry 清理的过期队列入队项 |
+| `infermesh_queue_wait_seconds` | Timer | `model` | 队列等待耗时 |
+| `infermesh_degradation_level` | Gauge | — | 当前降级级别 0–3 |
+| `infermesh_degradation_transitions_total` | Counter | `from`, `to` | 降级级别迁移次数 |
+| `infermesh_degradation_rejections_total` | Counter | `level`, `priority` | 降级策略拒绝次数 |
 | `infermesh_proxy_requests_total` 等 | — | `application=infermesh-gateway` | 公共标签 |
 
 ### 常用 PromQL
@@ -296,6 +305,9 @@ Compose 已通过 `deploy/grafana/provisioning/datasources/prometheus.yml` 自�
 | 控制面重复/僵死 Worker 且端口被占 | 强杀控制面后遗留子进程，或数据库/注册表不一致 | `Get-CimInstance Win32_Process -Filter "Name='java.exe'"` 找到 `infermesh-mock-worker` 进程并结束；`DELETE /admin/models/{id}` 后重新部署 |
 | 对账状态不收敛 | 本地编排进程存活但 `/health` 持续失败；端口不可达；`worker-host` 配置在容器内不可解析 | 查看控制面日志中 `UNHEALTHY`/`RESTARTING`；确认 `INFERMESH_WORKER_HOST` 可从控制面与网关访问（Compose 用服务名，K8s 用 `POD_IP`） |
 | `verify_platform.py` 某步超时 | 平台未启动/模型未就绪/配置被修改（如 `auth.enabled=false` 或限流阈值） | 先看脚本输出中第一条 `[FAIL]`；对照 `GET /admin/status`、`/admin/gateway/workers`；确保用默认 keys 启动或传入 `--admin-key` / `--api-key` / `--burst-key` |
+| 请求 `503 queue_full` / `queue_timeout` | 队列深度达到上限或超过 `queue.max-wait-ms` | 查看 `/internal/degradation` 的 `queueDepth` 与 Redis `queue:*` 键；扩容；增大 `queue.max-wait-ms`/`model-max-depth`；检查是否有 Worker 变慢 |
+| 请求 `503 degraded_l1/l2/l3` | 自动/手动降级策略拒绝当前优先级 | 查看 `GET /internal/degradation`；确认是否因 Worker 不可用/队列过深/EWMA TTFT 超阈值；必要时 `POST /internal/degradation/clear` 或调整优先级；修复 Worker 后被拒请求重试 |
+| 队列模型一直不消费 | 没有 Leader、所有 Worker 不可用或 Owner 心跳缺失 | 检查 `dispatch:leader` 键与网关日志 `wait-queue ownerId`；确认 `gateway:alive:*` 心跳；确认 `GET /internal/workers` 有 eligible=true 的 Worker；检查 `queue:meta:*` 状态 |
 
 ### 快速复位命令
 
@@ -310,6 +322,11 @@ curl.exe -s -X POST "http://127.0.0.1:18081/admin/gateway/strategy?strategy=llm-
 
 # 重启全部应用（保留 Redis/Postgres）
 .\scripts\start-local.ps1 -Restart
+
+# 手动设置/清除降级级别（示例：L2 持续 60s）
+curl.exe -X POST "http://localhost:18080/internal/degradation/override?level=2&ttlMs=60000" `
+  -H "X-Admin-Key: infermesh-admin-key" -H "Content-Type: application/json" -d '{"level":2,"ttlMs":60000}'
+curl.exe -X POST "http://localhost:18080/internal/degradation/clear" -H "X-Admin-Key: infermesh-admin-key"
 ```
 
 ## 16.8 安全清单
@@ -345,3 +362,4 @@ curl.exe -s -X POST "http://127.0.0.1:18081/admin/gateway/strategy?strategy=llm-
 4. KEDA 尚未接入，扩缩容使用控制面内置控制器；无 GPU 资源容量感知。
 5. Redis / PostgreSQL Compose 配置为单副本无持久卷，仅适合开发。
 6. 流式请求未强制总时长上限（仅首 Token 超时与帧间空闲超时）；长流式请求需结合客户端超时与限流控制。
+

@@ -34,7 +34,7 @@
 | 基于 GPU 显存和队列长度的路由 | vLLM `kv_cache_usage_perc`、`num_requests_waiting`、累计平均 TTFT | 用 **vLLM KV 池** 而非 DCGM 设备空闲显存做请求级可行性；DCGM 仅用于设备健康/异常；请求成本与输出长度估计；近期 EWMA；等待时间估计（谨慎，默认权重 0）；prefix cache 语义说明 |
 
 **V1 可复用**：Redis 原子租约思路、ZSET/TTL、网关 Reactor 非阻塞链路、`WorkerCircuitBreakerService`、
-`loadtest.py` 多档位持久连接压测、`verify_platform.py` 58 项回归。
+`loadtest.py` 多档位持久连接压测、`verify_platform.py` 68 项回归。
 
 ## 18.2 总体架构
 
@@ -631,7 +631,7 @@ infermesh:
 
 | 阶段 | 内容 | 验收 / 测试（含确定性测试） |
 | --- | --- | --- |
-| **V2.0 调度内核修复** | 修复候选耗尽语义（遍历全部合格候选 / 显式原因）；MetricState（OK/MISSING/STALE/PARSE_ERROR，缺失不当空闲）；标签感知解析器与原始 `_sum/_count`；共享 EWMA Hash（流式 TTFT/TPOT；非流式单独）；调度权重扩展位（L/M 默认 0）；控制面健康去抖与 heartbeat 字段 | 单测：陈旧/缺失指标不再优于新鲜空闲 Worker；多 Worker(>maxPickAttempts) 仍能选中空闲者；直方图增量/重启/零样本；`verify_platform.py` 58 项回归 |
+| **V2.0 调度内核修复** | 修复候选耗尽语义（遍历全部合格候选 / 显式原因）；MetricState（OK/MISSING/STALE/PARSE_ERROR，缺失不当空闲）；标签感知解析器与原始 `_sum/_count`；共享 EWMA Hash（流式 TTFT/TPOT；非流式单独）；调度权重扩展位（L/M 默认 0）；控制面健康去抖与 heartbeat 字段 | 单测：陈旧/缺失指标不再优于新鲜空闲 Worker；多 Worker(>maxPickAttempts) 仍能选中空闲者；直方图增量/重启/零样本；`verify_platform.py` 68 项回归 |
 | **V2.1 并发限制** | 分层租约单 Lua（租户/模型/Worker，保留 V1 Worker 键）；短预占+确认+续租+重绑；headroom 取整与 P0/P1 保留；租户 in-flight/P0 上限；InflightInspector UNKNOWN 语义与 Reconciler 摘流 | 并发一致性/超卖=0 的 Lua 测试与多网关压测；长流（>lease TTL）不断租；owner 崩溃 60s 内回收；硬故障才终止 worker；P0 在 P2/P3 饱和下的延迟改善 |
 | **V2.2 优先级与队列** | 优先级解析/校验/Aging（不授 headroom）；全局队列（键/状态机/幂等/过期索引/字节预算）；Leader CAS+fencing；lookahead+租户 DRR；owner 两阶段存活/NACK；统一拒绝契约与错误码；并发队列指标 | 确定性 Lua 状态机测试（认领后 owner 死、取消竞态、重放、meta 过期、租户满但其他租户被消费）；±5s 时钟偏移测试（Redis TIME）；多网关混合优先级：P0 明显优于 P3、P3 在 maxWait 内完成；单网关洪泛不影响另一网关 P1；大 Prompt 队列不 OOM；Pub/Sub 丢失仍能准入 |
 | **V2.3 熔断降级与剔除** | 错误分类表与中性结果；按模型熔断阈值；重试预算（本地/Redis）与 rebind；共享剔除 Hash（count/backoff/probe 锁）；Panic 规则修正；L0–L3 状态机（Leader 唯一写者、迟滞、手动 TTL、coordination-degraded）；Autoscaler 联动 | 状态转换表测试与故障演练：Worker 500/超时/进程退出/共享 GPU 致命 XID；多网关剔除收敛时间；L1/L2/L3 进入退出无抖动；降级期间队列低优被清理；Redis 断连/恢复 drain 门与半分区双放量测试；手动 override TTL |
@@ -668,4 +668,33 @@ KV 池紧张、长上下文、Redis 故障/延迟（Toxiproxy 或可控代理）
 | 租约/并发 | `gateway/.../reservation/ReservationService.java`、`control-plane/.../orchestrator/InflightInspector.java`、`reconcile/Reconciler.java` | 分层租约 Lua（保留 `{p}worker:{id}:leases` 键）；claim/confirm/renew/rebind/release；`InflightInspector` 返回 UNKNOWN 与 Reconciler 摘流语义；`key-prefix` 单主前提与文档 |
 | 队列/优先级/降级/剔除 | 新增 `gateway/.../queue/*`、`.../dispatch/*`、`.../degradation/*`、`.../health/*`；`circuit/WorkerCircuitBreakerService.java` | 全局队列与状态机 Lua、Leader 选主、DRR/lookahead、NACK；降级状态机与手动覆盖；共享剔除与探测锁；breaker 中性结果/模型阈值/错误分类；`Autoscaler` 与降级联动 |
 | 控制面与注册 | `gateway/.../registry/WorkerRegistryService.java`、`control-plane/.../registry/WorkerEntity.java`、`RegistryRepository.java`、`schema.sql`、`WorkerRegistryPublisher.java`、`Reconciler.java`、`ModelManagementService.java`、`api/RegisterWorkerRequest.java`、`api/DeployRequest.java`、`control-plane/.../config/ControlPlaneProperties.java` | schema/API 增加 weight、KV 池/每 token KV/block/TP、prefix flag、GPU UUID、heartbeat/readyAt、supportsPriority；发布 `lastHeartbeat`；Reconciler 健康去抖/心跳节流对齐；`AdminController` 增加 queue/degradation/ejection/gateway 代理端点（当前仅 3 个代理端点）；Dashboard 同步字段；K8s 清单为每个网关设置唯一 `GATEWAY_INSTANCE_ID`（或自动生成 ownerId） |
-| 压测与回归 | `scripts/loadtest.py`、`scripts/verify_platform.py`、`scripts/benchmark.py` | 增加优先级 Header/多网关/队列/降级/剔除场景；新增真实 Redis + Lua 单元/不变量/随机并发测试、时钟偏移/Redis 延迟/主从切换/Cluster slot 检查；Mock 只做算法/负载测试，KV 路由在真实 vLLM 上验证 |
+| 压测与回归 | `scripts/loadtest.py`、`scripts/verify_platform.py`、`scripts/benchmark.py`、`scripts/v2_scenarios.py` | 增加优先级 Header/队列/降级场景；Mock 做算法/负载测试，KV/EWMA 路径在真实 vLLM 上回归；V2 压测数据见 09.11 |
+
+## 18.9 V2 实现状态（2026-12-23）
+
+### 已实现并通过测试
+
+| 能力 | 实现位置 | 验证 |
+| --- | --- | --- |
+| 标签感知指标解析、MetricState、原始直方图 `_sum/_count` | `PrometheusMetricsParser`、`WorkerMetricsSnapshot`、`WorkerMetricsService` | common 6 项单测；解析跨 model 不再求和；缺失/损坏指标不再当空闲 |
+| 直方图增量 EWMA（TTFT/TPOT，处理重启/零样本） | `WorkerEwmaTracker`、`WorkerMetricsService`，共享 Hash 尽力写入 `metrics:ewma:{workerId}` | gateway 3 项 EWMA 单测；真实 vLLM EWMA 约 58ms |
+| 陈旧/缺失指标惩罚 | `SchedulerService` + `metrics.stale-penalty` | 单测：新鲜空闲优先于陈旧/缺失；`METRIC_STATE` 字段暴露 |
+| 候选耗尽语义修复（`max-pick-attempts<=0` 遍历全部候选） | `SchedulerService` | 4 Worker 测试：前 3 满时仍选中第 4 个 |
+| 分层租约（租户→模型→Worker）+ P0/P1 headroom + 租约续租 | `ReservationService`（本地回退 + Redis Lua） | gateway 4 项单测；真实/mock 压测后 Redis 无残留 |
+| 请求优先级、租户策略、Header 校验 | `GatewayProperties`、`ApiKeyRegistry`、`GatewayController`、`AdmissionContext` | E2E：L2 拒绝 P2、允许 P1；优先级队列 P0 先于 P3 |
+| 全局优先等待队列（ZSET 类队列 + 租户 ZSET + expiry + meta；Leader CAS 选主；Aging；租户轮转；取消/超时/过期；队列深度/拒绝码） | `WaitQueueService`、`InferenceProxyService` | E2E 12b/12d；`v2_scenarios.py` 优先级隔离；`loadtest.py` c=8/16/32 全成功 |
+| L0–L3 降级阶梯、迟滞、手动覆盖 TTL、`degraded_l*` | `DegradationService`、`GatewayController` | 2 项单测；E2E 12c；手动 L2 验证 |
+| 4xx 熔断中性结果 | `WorkerCircuitBreakerService.recordNeutral`、`InferenceProxyService` | 代码路径与现有熔断测试 |
+| 真实 vLLM 两副本回归 | — | 轻量 c=1/4/8 全成功（09.11.4） |
+
+### 与 18.0–18.8 设计的差异 / 后续项
+
+- **队列通知**：当前 Owner 通过 50ms 轮询 meta 获取准入结果（无 Pub/Sub 提示），换取了实现简单与丢通知容忍；后续可加 Pub/Sub 低延迟提示。
+- **降级/剔除共享状态**：降级为单网关本地评估（支持手动覆盖）；共享 Redis 降级租约与多网关统一剔除 Hash 尚未实现，多网关下依赖各自评估与共享健康状态。
+- **队列内存字节预算**：当前仅限制队列条数（模型/租户）；字节级预算在 `AdmissionContext` 预留后待接入。
+- **重试预算**：保留 V1 每请求 `max-retries`，未加全局/模型级重试令牌桶。
+- **DCGM / KV 池绝对显存**：当前用 vLLM `kv_cache_usage_perc` + `waiting` + EWMA 路由；DCGM 设备健康和显式 `kvPoolBytes`/`kvBytesPerToken` 字段留待后续。
+- **Owner 两阶段存活 / NACK**：当前 Leader 跳过心跳缺失 Owner 的队列项（不删除，等待过期清理）；准入后 Owner 仍有本地熔断检查与回退重试。
+
+这些差异已在 09.11 压测与 13 实现说明中如实记录；V2 的核心调度能力（负载均衡、优先级、动态队列、并发限制、故障剔除、熔断降级、GPU 显存/队列路由）已可运行并通过 37 项单测与 68 项端到端检查。
+

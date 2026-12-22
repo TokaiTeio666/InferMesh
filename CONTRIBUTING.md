@@ -51,6 +51,9 @@ python .\scripts\benchmark.py --prepare --model bench-qwen-7b --replicas 3 `
 python .\scripts\loadtest.py --model qwen-real --concurrencies 1,4,8,16,24 `
   --requests 24 --max-tokens 64 --include-usage --ignore-eos --label my-loadtest
 
+# V2 优先级隔离场景（P3 饱和背景 + P0 探测；需先部署测试模型）
+python .\scripts\v2_scenarios.py --model v2-bench --background 8 --duration 12
+
 # 停止
 .\scripts\stop-local.ps1 -AppsOnly
 ```
@@ -88,7 +91,7 @@ mvn -pl infermesh-control-plane -am test
 ### 修改网关 / 调度器
 
 - 单元测试至少覆盖：候选过滤、评分、预占冲突重试、重试边界。
-- 运行 `python scripts/verify_platform.py`，确认 58 项端到端检查仍通过。
+- 运行 `python scripts/verify_platform.py`，确认 68 项端到端检查仍通过。
 - 涉及调度权重、公平性或准入行为时，运行 `scripts/loadtest.py` 与/或 `scripts/benchmark.py` 做前后 A/B，并将原始 JSON 结果保存到 `benchmarks/results/`。
 - 涉及流式行为时，确认：
   - 首个 Token 前失败可故障转移且不提前提交响应头；
@@ -147,3 +150,4 @@ docs: add API reference and operations runbook
 | 运维与排障 | [16 · 运维手册](docs/16-operations.md) |
 | 关键架构取舍 | [17 · 架构决策记录](docs/17-adr.md) |
 | 测试与实验 | [09 · 测试与性能实验](docs/09-testing.md) |
+

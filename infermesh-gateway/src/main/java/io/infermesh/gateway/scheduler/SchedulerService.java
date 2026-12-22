@@ -86,13 +86,20 @@ public class SchedulerService {
     }
 
     public Mono<SchedulingDecision> schedule(String model, String requestId, Set<String> excludedWorkers) {
+        return schedule(io.infermesh.gateway.admission.AdmissionContext.minimal(model, requestId), excludedWorkers);
+    }
+
+    public Mono<SchedulingDecision> schedule(io.infermesh.gateway.admission.AdmissionContext context,
+                                             Set<String> excludedWorkers) {
         synchronized (selectionLock) {
-            return scheduleLocked(model, requestId, excludedWorkers);
+            return scheduleLocked(context, excludedWorkers);
         }
     }
 
-    private Mono<SchedulingDecision> scheduleLocked(String model, String requestId, Set<String> excludedWorkers) {
+    private Mono<SchedulingDecision> scheduleLocked(io.infermesh.gateway.admission.AdmissionContext context,
+                                                    Set<String> excludedWorkers) {
         long startedNanos = System.nanoTime();
+        String model = context.model();
         SchedulingStrategy currentStrategy = strategy.get();
         List<CandidateEvaluation> evaluations = evaluate(model);
 
@@ -108,20 +115,22 @@ public class SchedulerService {
         }
 
         List<CandidateEvaluation> ordered = order(eligible, currentStrategy, model);
-        int maxAttempts = Math.max(1, Math.min(
-                properties.getScheduler().getMaxPickAttempts(), ordered.size()));
+        int configuredMax = properties.getScheduler().getMaxPickAttempts();
+        int maxAttempts = configuredMax <= 0
+                ? ordered.size()
+                : Math.max(1, Math.min(configuredMax, ordered.size()));
         List<CandidateEvaluation> attempts = ordered.subList(0, maxAttempts);
 
-        return attemptReserve(model, requestId, currentStrategy, evaluations, attempts, 0, startedNanos);
+        return attemptReserve(context, currentStrategy, evaluations, attempts, 0, startedNanos);
     }
 
-    private Mono<SchedulingDecision> attemptReserve(String model,
-                                                    String requestId,
+    private Mono<SchedulingDecision> attemptReserve(io.infermesh.gateway.admission.AdmissionContext context,
                                                     SchedulingStrategy currentStrategy,
                                                     List<CandidateEvaluation> evaluations,
                                                     List<CandidateEvaluation> attempts,
                                                     int index,
                                                     long startedNanos) {
+        String model = context.model();
         if (index >= attempts.size()) {
             recordDecision(currentStrategy, "reservation_exhausted", "none");
             return Mono.error(new NoAvailableWorkerException(model,
@@ -132,15 +141,15 @@ public class SchedulerService {
         int maxConcurrency = worker.maxConcurrency() > 0
                 ? worker.maxConcurrency() : properties.getReservation().getDefaultMaxConcurrency();
 
-        return reservationService.reserve(worker.id(), requestId, maxConcurrency)
-                .flatMap(acquired -> {
-                    if (acquired) {
+        return reservationService.reserve(context, worker.id(), maxConcurrency)
+                .flatMap(result -> {
+                    if (result.acquired()) {
                         recordDecision(currentStrategy, "selected", worker.id());
                         long latencyMicros = (System.nanoTime() - startedNanos) / 1_000;
                         meterRegistry.timer("infermesh_scheduler_decision_latency_seconds")
                                 .record(java.time.Duration.ofNanos((System.nanoTime() - startedNanos)));
                         log.debug("scheduled request {} model={} strategy={} worker={} score={} attempt={} latencyMicros={}",
-                                requestId, model, currentStrategy, worker.id(),
+                                context.requestId(), model, currentStrategy, worker.id(),
                                 candidate.score().score(), index + 1, latencyMicros);
                         return Mono.just(new SchedulingDecision(
                                 worker,
@@ -151,8 +160,13 @@ public class SchedulerService {
                                 candidate.score().staleMetrics(),
                                 evaluations));
                     }
+                    if (result.limitedByTenantOrModel()) {
+                        recordDecision(currentStrategy, result.reason().toLowerCase(), "none");
+                        return Mono.error(new NoAvailableWorkerException(model,
+                                "concurrency limit reached: " + result.reason(), false));
+                    }
                     recordDecision(currentStrategy, "reserve_conflict", worker.id());
-                    return attemptReserve(model, requestId, currentStrategy, evaluations,
+                    return attemptReserve(context, currentStrategy, evaluations,
                             attempts, index + 1, startedNanos);
                 });
     }
@@ -252,12 +266,28 @@ public class SchedulerService {
         return result;
     }
 
+    /**
+     * Eligible workers for a model, ordered by the currently selected strategy.
+     * Used by the wait-queue dispatcher (which then atomically reserves one).
+     */
+    public List<CandidateEvaluation> rankEligible(String model) {
+        List<CandidateEvaluation> eligible = evaluate(model).stream()
+                .filter(CandidateEvaluation::eligible)
+                .collect(Collectors.toList());
+        if (eligible.isEmpty()) {
+            return List.of();
+        }
+        return order(eligible, strategy.get(), model);
+    }
+
     private CandidateEvaluation evaluateWorker(WorkerRegistration worker, long now,
                                                SchedulingStrategy currentStrategy) {
         Optional<WorkerMetricsSnapshot> snapshotOpt = metricsService.snapshot(worker.id());
         WorkerMetricsSnapshot snapshot = snapshotOpt.orElse(null);
-        boolean stale = snapshot == null
+        // Missing/parse-error/stale metrics must NOT look like an idle worker.
+        boolean unknownMetrics = snapshot == null
                 || snapshot.updatedAtMillis() <= 0
+                || snapshot.metricState() != io.infermesh.common.MetricState.OK
                 || snapshot.stale(now, properties.getMetrics().getStaleAfterMs());
         boolean healthy = snapshot == null || snapshot.available();
         int virtualInflight = reservationService.inflight(worker.id());
@@ -268,15 +298,21 @@ public class SchedulerService {
         int running = snapshot == null ? 0 : snapshot.runningRequests();
         int waiting = snapshot == null ? 0 : snapshot.waitingRequests();
         double kv = snapshot == null ? 0.0 : snapshot.kvCacheUsage();
-        double ttft = snapshot == null ? 0.0 : snapshot.avgTtftSeconds();
-        double tpot = snapshot == null ? 0.0 : snapshot.avgTpotSeconds();
+        double ttft = 0.0;
+        double tpot = 0.0;
+        if (!unknownMetrics) {
+            ttft = metricsService.ewmaTtftSeconds(worker.id())
+                    .orElse(snapshot.avgTtftSeconds());
+            tpot = metricsService.ewmaTpotSeconds(worker.id())
+                    .orElse(snapshot.avgTpotSeconds());
+        }
 
         int effectiveLoad = Math.max(running, virtualInflight);
         double q;
         double r;
         double k;
         double t;
-        if (stale) {
+        if (unknownMetrics) {
             q = 0.0;
             r = clamp((double) effectiveLoad / maxConcurrency);
             k = 0.0;
@@ -290,7 +326,8 @@ public class SchedulerService {
         double score = properties.getScheduler().getWaitingWeight() * q
                 + properties.getScheduler().getRunningWeight() * r
                 + properties.getScheduler().getKvCacheWeight() * k
-                + properties.getScheduler().getTtftWeight() * t;
+                + properties.getScheduler().getTtftWeight() * t
+                + (unknownMetrics ? Math.max(0.0, properties.getMetrics().getStalePenalty()) : 0.0);
 
         String filterReason = null;
         if (!WorkerRegistration.STATE_READY.equalsIgnoreCase(worker.state())) {
@@ -300,7 +337,7 @@ public class SchedulerService {
         } else if (circuitBreakerService.isBlocked(worker.id())) {
             filterReason = "FILTERED_CIRCUIT_OPEN";
         } else if (currentStrategy == SchedulingStrategy.LLM_AWARE
-                && !stale && kv > properties.getScheduler().getMaxKvCacheUsage()) {
+                && !unknownMetrics && kv > properties.getScheduler().getMaxKvCacheUsage()) {
             filterReason = "FILTERED_KV_SATURATED";
         }
 
@@ -308,7 +345,7 @@ public class SchedulerService {
                 worker.id(),
                 score,
                 q, r, k, t,
-                stale,
+                unknownMetrics,
                 virtualInflight,
                 running,
                 waiting,

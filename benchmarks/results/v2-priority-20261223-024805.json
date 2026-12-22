@@ -1,0 +1,41 @@
+{
+  "timestamp": "2026-12-23T02:48:05+0800",
+  "label": "v2-priority-isolation",
+  "model": "v2-bench",
+  "background_concurrency": 8,
+  "duration_seconds": 12.0,
+  "p0": {
+    "requests": 20,
+    "success": 20,
+    "statuses": {
+      "200": 20
+    },
+    "ttft_ms_p50": 125.68,
+    "ttft_ms_p95": 142.52,
+    "ttft_ms_avg": 125.07,
+    "elapsed_ms_p50": 278.92,
+    "elapsed_ms_p95": 295.63,
+    "worker_distribution": {
+      "dep-36479a08-w1": 11,
+      "dep-36479a08-w0": 9
+    }
+  },
+  "p3_background": {
+    "requests": 62,
+    "success": 62,
+    "statuses": {
+      "200": 62
+    },
+    "ttft_ms_p50": 123.21,
+    "ttft_ms_p95": 1714.34,
+    "ttft_ms_avg": 574.42,
+    "elapsed_ms_p50": 1306.68,
+    "elapsed_ms_p95": 2896.0,
+    "worker_distribution": {
+      "dep-36479a08-w0": 30,
+      "dep-36479a08-w1": 32
+    }
+  },
+  "p0_ttft_avg_ms": 125.07,
+  "p3_ttft_avg_ms": 574.42
+}

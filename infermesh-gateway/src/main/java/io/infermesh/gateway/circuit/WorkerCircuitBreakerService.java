@@ -169,6 +169,14 @@ public class WorkerCircuitBreakerService {
         }
     }
 
+    /**
+     * Neutral outcome (e.g. upstream 4xx caused by the client request): does not
+     * count as success or failure; releases a HALF_OPEN probe slot if held.
+     */
+    public void recordNeutral(String workerId) {
+        recordCancel(workerId);
+    }
+
     public CircuitSnapshot snapshot(String workerId) {
         State s = state(workerId);
         synchronized (s) {

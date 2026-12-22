@@ -12,8 +12,12 @@
 | 多租户限流 | 已实现 | Redis Lua 令牌桶 + 本地降级桶；响应带 `X-RateLimit-*` |
 | 统一错误格式 | 已实现 | OpenAI 风格 `{"error": {...}}`，含 `code` / `type` |
 | Worker 注册与健康检查 | 已实现 | 控制面写 Redis registry；网关节流式读取并周期抓取 `/health`、`/metrics` |
-| Round Robin / Least Loaded / LLM-aware 调度 | 已实现 | 可在运行时通过管理接口热切换；LLM-aware 为 Filter–Score–Pick；近等分候选轮转（`tie-break-epsilon`）保证低并发公平性；默认权重 0.20/0.15/0.20/0.45（压测调优） |
-| 过载有界准入等待 | 已实现 | 合格 Worker 租约已满时，按 50ms 重试最多 `capacity-wait-ms`（默认 3000ms）再返回 503；无合格 Worker 仍立即 503 |
+| Round Robin / Least Loaded / LLM-aware 调度 | 已实现 | 可运行时热切换；LLM-aware 为 Filter–Score–Pick；近等分候选轮转；标签感知指标解析 + MetricState；直方图增量 EWMA；陈旧/缺失指标惩罚；默认权重 0.20/0.15/0.20/0.45 |
+| 请求优先级 | 已实现（V2） | P0–P3；API Key 租户策略 + `X-InferMesh-Priority`（含别名）；越权降级；队列按有效优先级（Aging）排序；headroom 仅原始 P0/P1 可用 |
+| 动态等待队列 | 已实现（V2） | Redis 每模型优先级 ZSET + 租户 ZSET + expiry 索引 + meta；Leader CAS 选主 Dispatcher；受控 lookahead + 租户轮转 + Aging；Owner 轮询 meta；NACK/取消/过期清理；队列上限、TTL、指标 |
+| 分层并发限制 | 已实现（V2） | 租户 in-flight → 模型 in-flight → Worker 租约，单 Lua 原子获取；P0/P1 headroom；租约续租；`InflightInspector` 仍读 V1 Worker 键 |
+| 降级阶梯 | 已实现（V2） | L0–L3 本地评估 + 迟滞 + 手动覆盖 TTL（Admin API）；L1 拒绝 P3，L2 拒绝 P2/P3，L3 仅 P0；`degraded_l*` 错误码 |
+| 过载有界准入等待 | 已实现 | 队列开启时进入全局优先队列；队列关闭时回退 V1 50ms 重试 `capacity-wait-ms`；无合格 Worker 立即 503 |
 | Redis 原子并发额度预占 | 已实现 | ZSET 租约（requestId 幂等、逐请求 TTL）+ 本地 pending 计数 + 同网关选择锁；Redis 不可用时本地降级 |
 | 熔断与健康隔离 | 已实现 | 自研三态熔断器（可替换为 Resilience4j），按 Worker 维度统计失败率/慢调用率 |
 | 流式故障语义 | 已实现 | 首个 Token 前失败自动重试其他 Worker；已输出 Token 后返回 SSE `stream_interrupted` 事件，不透明重试 |
@@ -25,8 +29,8 @@
 | 自动扩缩容 | 已实现 | 控制面内置扩缩容控制器：等待队列/KV Cache 指标 + 冷却时间 + 稳定窗口 + min/max |
 | 管理后台 | 已实现 | 控制面 `/` 静态 Dashboard：模型部署、扩缩容、实时 Worker 分数、策略切换 |
 | Mock Worker | 已实现 | OpenAI 兼容 SSE、Prometheus 指标、并发/排队模拟、故障/延迟注入 |
-| 单元测试 | 24 个全部通过 | common 4、gateway 16、control-plane 4 |
-| 端到端验证脚本 | 58 项检查全部通过 | `scripts/verify_platform.py` |
+| 单元测试 | 37 个全部通过 | common 6、gateway 27、control-plane 4 |
+| 端到端验证脚本 | 68 项检查全部通过 | `scripts/verify_platform.py` |
 | 压测与调度对比 | 已实现并运行 | `scripts/benchmark.py`（单档位调度策略对比）与 `scripts/loadtest.py`（持久连接、多并发档位、固定 Token 数）；两轮实测与 A/B 见 [09 · 测试与性能实验](09-testing.md) 9.9 / 9.10 |
 | Docker Compose 开发者栈 | 已实测核心服务 | `deploy/docker-compose.yml`：Redis / PostgreSQL / 控制面（容器内运行 mock worker 进程）/ 网关已启动并完成部署与流式调用验证；Prometheus / Grafana 配置已校验并构建镜像 |
 | Kubernetes 清单 | 已提供 | `deploy/kubernetes/`：演示栈 + 真实 vLLM GPU Worker 模板 |
@@ -216,7 +220,10 @@ Mock Worker 使用同一套调度逻辑。实测中还启动了第二个真实 v
 | 指标先经 Prometheus | 调度器直接周期抓取各 Worker `/metrics`（已暴露 Actuator Prometheus + Compose Prometheus） | 去掉请求路径对监控系统的依赖；同时保留 Prometheus 作为外部观测与告警数据源 |
 | 设计中的 `maxConcurrency` 仅表示并发上限 | 网关预占上限；LLM-aware 的 `R` 压力取 `max(running, virtualInflight)`；同网关选择锁 + pending 计数 | 解决多个同网关请求在 Redis 往返期间同时选到"看起来空闲"的同一 Worker 的竞争问题 |
 | 设计初始权重 0.35/0.25/0.25/0.15 | 默认权重 0.20/0.15/0.20/0.45；近等分候选轮转 `tie-break-epsilon=0.01` | 第二轮压测显示提高 TTFT 权重可避开慢副本，近等分轮转改善低并发公平性，见 9.10 |
-| 过载立即返回 503 | 合格 Worker 租约已满时最多等待 `capacity-wait-ms=3000` 再返回 503 | 24 VU 突发压测中成功率从 16.7% 提升到 85.4%，以尾延迟增加换取接纳率；可配置权衡 |
+| 过载立即返回 503 | 队列开启时进入 Redis 全局优先队列（V2），队列关闭时回退 `capacity-wait-ms` 轮询 | V2 压测：c=32 超容量 4× 时 160/160 成功；优先级隔离 P0 平均 TTFT 125ms vs P3 574ms |
+| 设计中的共享 Leader 队列 + Pub/Sub 通知 | 已实现 Leader CAS 选主 + Redis 优先队列 + Owner 轮询 meta（50ms）；通知走轮询而非 Pub/Sub | 降低实现复杂度并容忍丢通知；后续可加 Pub/Sub 低延迟提示 |
+| 设计中共享降级状态/多网关剔除 | 当前降级为单网关本地评估（L0–L3 + 手动覆盖）；多网关剔除共享 Hash 未实现，依赖现有健康检查/熔断/Redis 注册表 | 单网关/演示与压测已验证；多网关共享状态列入 V3 观测/控制面 |
+| 设计中 DCGM/KV 池绝对显存可行性 | 当前路由使用 vLLM `kv_cache_usage_perc`（GPU KV 显存压力）、waiting 队列长度、EWMA TTFT/TPOT；未接入 DCGM 绝对显存 | vLLM 预分配 KV 池下设备 free 不代表请求可用显存；DCGM 与显式 KV 池字段列入 V3/后续 |
 
 ## 13.7 已知限制与下一步
 
@@ -229,3 +236,4 @@ Mock Worker 使用同一套调度逻辑。实测中还启动了第二个真实 v
 7. **认证与密钥管理**：API Key 与 Admin Key 为配置文件明文默认值；生产应接入密钥管理、动态租户表与 Scope 控制。
 
 相关实测数据见 [09 · 测试与性能实验](09-testing.md)。
+

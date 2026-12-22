@@ -412,3 +412,53 @@ Mock 环境：3 个 `infermesh-mock-worker`（TTFT 80ms、60 tokens/s、`maxConc
 - 调度公平性、过载接纳、Mock 指标语义与默认 TTFT 权重均已通过数据驱动改进，并由单元测试与端到端/压测脚本锁定。
 - 过载容量等待是一个**可配置的延迟—成功率权衡**：默认 3s 在 24 VU（超容量 50%）持续突发下将成功率从 16.7% 提升至 85.4%，但排队请求 TTFT 尾延迟显著增加；生产应按 SLO 调整 `capacity-wait-ms`，或结合有界队列/拒绝策略。
 - 真实 vLLM 两副本共享同一块 8GB GPU，c=16 时吞吐约 550–750 tok/s；多 GPU 线性扩展与 Prefix Cache 感知路由仍是后续工作。
+
+## 9.11 V2 实现后的压测与稳定性数据（2026-12-23）
+
+V2 实现范围：标签感知指标解析 + MetricState、直方图增量 EWMA、陈旧指标惩罚、候选耗尽语义修复、分层租约（租户/模型/Worker）+ P0/P1 headroom、优先级解析与租户策略、Redis 全局等待队列（优先级类 ZSET + 租户 ZSET + 老化 + 租户轮转 + Leader CAS 选主）、租约续租、L0–L3 降级阶梯与手动覆盖、非重试 4xx 熔断中性结果。单元测试 **37** 项、端到端检查 **68** 项全部通过。
+
+### 9.11.1 优先级隔离（Mock，2 Worker × maxConcurrency 4，TTFT 100ms，50 tok/s）
+
+场景：8 个 P3 长请求（max_tokens=60）持续占满容量 12s；每 0.35s 发送一个 P0 短请求（max_tokens=8）。结果文件 `benchmarks/results/v2-priority-20261223-024805.json`。
+
+| 优先级 | 请求数 | 成功 | TTFT P50 | TTFT P95 | TTFT 平均 | 端到端 P50 | Worker 分布 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| P0（高优探测） | 20 | 20/20 | 125.68ms | 142.52ms | 125.07ms | 278.92ms | 11 / 9 |
+| P3（后台饱和） | 62 | 62/62 | 123.21ms | 1714.34ms | 574.42ms | 1306.68ms | 30 / 32 |
+
+结论：容量被 P3 占满时，P0 通过全局优先队列插队，平均 TTFT 125ms（不含长队列等待），P3 平均 TTFT 574ms、P95 1714ms；全部请求成功，无饥饿（P3 在 12s 窗口内全部完成）。
+
+### 9.11.2 队列并发扫描（Mock，容量 8）
+
+`scripts/loadtest.py --model v2-bench --concurrencies 8,16,32 --requests 32 --max-tokens 16`，结果文件 `benchmarks/results/loadtest-20261223-024822.json`。
+
+| 并发 | 成功 | 请求吞吐 | Token 吞吐 | TTFT P50 | TTFT P95 | 端到端 P95 | Worker 分布 | 重试 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8（容量） | 32/32 | 18.909 req/s | 302.55 tok/s | 109.02ms | 130.18ms | 437.86ms | 16 / 16 | 0 |
+| 16（2×容量） | 32/32 | 17.794 req/s | 284.71 tok/s | 121.79ms | 1479.91ms | 1786.32ms | 16 / 16 | 0 |
+| 32（4×容量） | 32/32 | 16.195 req/s | 259.13 tok/s | 849.64ms | 1643.23ms | 1951.19ms | 16 / 16 | 0 |
+
+所有过容量请求经队列等待后成功，无 503；TTFT 增幅来自排队等待，Worker 分布严格均衡。
+
+### 9.11.3 持续稳定性（Mock，c=32 × 160 请求，超容量 4×）
+
+结果文件 `benchmarks/results/loadtest-20261223-024842.json`：
+
+- 成功 **160/160**，错误 0，重试 0；墙钟 8.674s；18.446 req/s；295.14 tok/s。
+- 排队等待随饱和上升：TTFT P50 121.11ms（直接准入的约一半请求）/ P95 7730.37ms / P99 7974.41ms（队列尾）；端到端 P50 428.33ms / P95 8034.99ms。
+- Worker 分布 **80 / 80**（CV 0.0）；网关工作集内存 601.9MB → 569.3MB（无增长）。
+- 测试结束后 Redis `worker:*:leases` 与 `limit:*:inflight` 无残留；队列深度 0；降级级别 `L0`。
+
+### 9.11.4 真实 vLLM 两副本轻量回归（c=1/4/8，16 请求/档，32 tokens）
+
+结果文件 `benchmarks/results/loadtest-20261223-024910.json`：
+
+| 并发 | 成功 | 请求吞吐 | Token 吞吐 | TTFT P50 | TTFT P95 | Worker 分布 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 16/16 | 1.387 req/s | 44.38 tok/s | 55.21ms | 64.35ms | — |
+| 4 | 16/16 | 4.718 req/s | 150.96 tok/s | 76.83ms | 103.38ms | 8 / 8 |
+| 8 | 16/16 | 10.489 req/s | 335.65 tok/s | 75.88ms | 78.96ms | 8 / 8 |
+
+V2 的标签感知解析（按 `model_name` 选择 series）、EWMA、分层租约与队列在真实 vLLM 路径上工作正常。
+
+> **环境故障记录**：在 V2 优先级验证时，对同一块 8GB GPU 上两个真实 vLLM 容器同时发起 16 个并发、max_tokens 90–190 的长请求，两个 vLLM 的 EngineCore 均出现 `CUDA error: unknown error` 并退出（GPU 驱动/WSL 层故障，非平台代码异常）。平台侧正常检测到 Worker 变 UNHEALTHY / 指标 MISSING 并触发降级（L2），验证了故障剔除与降级路径；随后重启 Docker/WSL GPU 后轻量回归通过。后续真实 GPU 压测应控制单卡并发/显存预算，并把 XID/CUDA 错误纳入节点健康告警。

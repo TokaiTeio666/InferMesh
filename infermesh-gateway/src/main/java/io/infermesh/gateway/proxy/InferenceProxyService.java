@@ -3,9 +3,15 @@ package io.infermesh.gateway.proxy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.infermesh.common.InferMeshHeaders;
+import io.infermesh.common.WorkerRegistration;
+import io.infermesh.gateway.admission.AdmissionContext;
+import io.infermesh.gateway.degradation.DegradationService;
 import io.infermesh.gateway.circuit.WorkerCircuitBreakerService;
 import io.infermesh.gateway.config.GatewayProperties;
 import io.infermesh.gateway.registry.WorkerRegistryService;
+import io.infermesh.gateway.queue.WaitQueueService;
+import io.infermesh.gateway.queue.WaitQueueService.QueueAdmission;
+import io.infermesh.gateway.queue.WaitQueueService.QueueException;
 import io.infermesh.gateway.reservation.ReservationService;
 import io.infermesh.gateway.scheduler.NoAvailableWorkerException;
 import io.infermesh.gateway.scheduler.SchedulerService;
@@ -33,7 +39,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -58,6 +66,8 @@ public class InferenceProxyService {
     private final ReservationService reservationService;
     private final WorkerCircuitBreakerService circuitBreakerService;
     private final WorkerRegistryService registryService;
+    private final WaitQueueService waitQueueService;
+    private final DegradationService degradationService;
     private final WebClient webClient;
     private final MeterRegistry meterRegistry;
     private final ObjectMapper objectMapper;
@@ -67,6 +77,8 @@ public class InferenceProxyService {
                                  ReservationService reservationService,
                                  WorkerCircuitBreakerService circuitBreakerService,
                                  WorkerRegistryService registryService,
+                                 WaitQueueService waitQueueService,
+                                 DegradationService degradationService,
                                  WebClient inferenceWebClient,
                                  MeterRegistry meterRegistry,
                                  ObjectMapper objectMapper) {
@@ -75,13 +87,16 @@ public class InferenceProxyService {
         this.reservationService = reservationService;
         this.circuitBreakerService = circuitBreakerService;
         this.registryService = registryService;
+        this.waitQueueService = waitQueueService;
+        this.degradationService = degradationService;
         this.webClient = inferenceWebClient;
         this.meterRegistry = meterRegistry;
         this.objectMapper = objectMapper;
     }
 
     public Mono<ProxyResponse> execute(String path, JsonNode requestBody, String requestId,
-                                       DataBufferFactory bufferFactory) {
+                                       String tenant, int priority, int tenantMaxInflight,
+                                       String clientRequestId, DataBufferFactory bufferFactory) {
         if (requestBody == null || !requestBody.isObject()) {
             return Mono.just(errorResponse(400, "invalid_request_error",
                     "Request body must be a JSON object", "invalid_request", requestId, bufferFactory));
@@ -107,18 +122,41 @@ public class InferenceProxyService {
             return Mono.just(errorResponse(400, "invalid_request_error",
                     "Request body is not valid JSON", "invalid_json", requestId, bufferFactory));
         }
+        if (!degradationService.allows(priority)) {
+            Counter.builder("infermesh_degradation_rejections_total")
+                    .tag("level", degradationService.level().name())
+                    .tag("priority", String.valueOf(priority))
+                    .register(meterRegistry)
+                    .increment();
+            return Mono.just(errorResponse(503, "service_unavailable",
+                    "Service is degraded (level " + degradationService.level().name()
+                            + "); priority " + priority + " is temporarily rejected",
+                    degradationService.rejectCode(), requestId, bufferFactory));
+        }
         boolean stream = requestBody.path("stream").asBoolean(false);
+        long startedNanos = System.nanoTime();
+        AdmissionContext admission = new AdmissionContext(
+                requestId,
+                clientRequestId,
+                model,
+                tenant == null || tenant.isBlank() ? "anonymous" : tenant,
+                Math.max(0, Math.min(3, priority)),
+                Math.max(0, tenantMaxInflight),
+                estimatePromptTokens(requestBody),
+                resolveMaxTokens(requestBody),
+                stream,
+                startedNanos);
         RequestContext context = new RequestContext(
-                path, model, bodyBytes, requestId, stream, bufferFactory, System.nanoTime());
+                path, model, bodyBytes, requestId, stream, bufferFactory, startedNanos, admission);
         return attempt(context, new LinkedHashSet<>(), 0);
     }
 
     private Mono<ProxyResponse> attempt(RequestContext context, Set<String> excluded, int attempt) {
-        return schedulerService.schedule(context.model(), context.requestId(), excluded)
+        return schedulerService.schedule(context.admission(), excluded)
                 .flatMap(decision -> {
                     String workerId = decision.worker().id();
                     if (!circuitBreakerService.allowRequest(workerId)) {
-                        reservationService.release(workerId, context.requestId());
+                        reservationService.release(context.admission(), workerId);
                         recordRetry("circuit_open");
                         excluded.add(workerId);
                         if (attempt < properties.getProxy().getMaxRetries()) {
@@ -136,6 +174,9 @@ public class InferenceProxyService {
                 .onErrorResume(error -> {
                     if (error instanceof NoAvailableWorkerException noWorker) {
                         if (noWorker.capacityExhausted()) {
+                            if (attempt == 0 && properties.getQueue().isEnabled()) {
+                                return queueAdmission(context, excluded);
+                            }
                             long waitBudgetMs = properties.getProxy().getCapacityWaitMs();
                             long elapsedMs = elapsedMillis(context.startedNanos());
                             if (waitBudgetMs > 0 && elapsedMs < waitBudgetMs) {
@@ -160,6 +201,51 @@ public class InferenceProxyService {
                 });
     }
 
+    private Mono<ProxyResponse> queueAdmission(RequestContext context, Set<String> excluded) {
+        return waitQueueService.enqueueAndWait(context.admission())
+                .flatMap((QueueAdmission admission) -> {
+                    String workerId = admission.workerId();
+                    Optional<WorkerRegistration> workerOpt = registryService.get(workerId);
+                    if (workerOpt.isEmpty()) {
+                        reservationService.release(context.admission(), workerId);
+                        return attempt(context, excluded, 1);
+                    }
+                    if (!circuitBreakerService.allowRequest(workerId)) {
+                        reservationService.release(context.admission(), workerId);
+                        excluded.add(workerId);
+                        return attempt(context, excluded, 1);
+                    }
+                    WorkerRegistration worker = workerOpt.get();
+                    SchedulingDecision decision = new SchedulingDecision(
+                            worker, 0.0, admission.strategy(), "QUEUED_ADMITTED",
+                            1, false, List.of());
+                    if (context.streaming()) {
+                        return streamAttempt(context, decision, 0, excluded);
+                    }
+                    return nonStreamAttempt(context, decision, 0, excluded);
+                })
+                .onErrorResume(error -> {
+                    if (error instanceof QueueException queueError) {
+                        log.debug("queue admission ended for request {}: {} ({})",
+                                context.requestId(), queueError.code(), queueError.getMessage());
+                        recordOutcome(context, "none", queueError.code(), context.streaming(),
+                                context.startedNanos());
+                        return Mono.just(errorResponse(503, "service_unavailable",
+                                queueError.getMessage(), queueError.code(),
+                                context.requestId(), context.bufferFactory()));
+                    }
+                    if (error instanceof NoAvailableWorkerException) {
+                        return Mono.just(errorResponse(503, "service_unavailable",
+                                error.getMessage(), "no_available_worker",
+                                context.requestId(), context.bufferFactory()));
+                    }
+                    log.error("queue admission failed for request {}: {}", context.requestId(), error.toString());
+                    return Mono.just(errorResponse(503, "service_unavailable",
+                            "Queue coordination unavailable", "queue_unavailable",
+                            context.requestId(), context.bufferFactory()));
+                });
+    }
+
     // ------------------------------------------------------------------
     // Streaming path
     // ------------------------------------------------------------------
@@ -167,7 +253,7 @@ public class InferenceProxyService {
     private Mono<ProxyResponse> streamAttempt(RequestContext context, SchedulingDecision decision,
                                               int attempt, Set<String> excluded) {
         String workerId = decision.worker().id();
-        AttemptState state = new AttemptState(workerId, context.requestId());
+        AttemptState state = new AttemptState(workerId, context.admission());
         long dispatchNanos = System.nanoTime();
         String url = joinUrl(decision.worker().url(), context.path());
 
@@ -338,7 +424,7 @@ public class InferenceProxyService {
     private Mono<ProxyResponse> nonStreamAttempt(RequestContext context, SchedulingDecision decision,
                                                  int attempt, Set<String> excluded) {
         String workerId = decision.worker().id();
-        AttemptState state = new AttemptState(workerId, context.requestId());
+        AttemptState state = new AttemptState(workerId, context.admission());
         long dispatchNanos = System.nanoTime();
         String url = joinUrl(decision.worker().url(), context.path());
 
@@ -376,8 +462,8 @@ public class InferenceProxyService {
                                             "Worker '" + workerId + "' returned HTTP " + status,
                                             "upstream_error", context.requestId(), context.bufferFactory()));
                                 }
-                                // Client error from the worker: pass through unchanged.
-                                state.successOnce(elapsed);
+                                // Client error from the worker: pass through unchanged; neutral for breaker.
+                                state.neutralOnce();
                                 state.releaseOnce();
                                 recordOutcome(context, workerId, "client_error", false, context.startedNanos());
                                 return Mono.just(new ProxyResponse(status, contentType,
@@ -406,7 +492,7 @@ public class InferenceProxyService {
                                                             boolean streaming) {
         String workerId = decision.worker().id();
         if (!isRetryableStatus(status)) {
-            state.successOnce(elapsedMillis(context.startedNanos()));
+            state.neutralOnce();
             state.releaseOnce();
             recordOutcome(context, workerId, "client_error", streaming, context.startedNanos());
             byte[] bytes = errorBody == null ? new byte[0] : errorBody.getBytes(StandardCharsets.UTF_8);
@@ -580,6 +666,38 @@ public class InferenceProxyService {
         return normalizedBase + normalizedPath;
     }
 
+    private static int estimatePromptTokens(JsonNode body) {
+        int chars = 0;
+        JsonNode messages = body.path("messages");
+        if (messages.isArray()) {
+            for (JsonNode message : messages) {
+                JsonNode content = message.path("content");
+                if (content.isTextual()) {
+                    chars += content.asText().length();
+                } else if (content.isArray()) {
+                    for (JsonNode part : content) {
+                        if (part.has("text")) {
+                            chars += part.get("text").asText().length();
+                        }
+                    }
+                }
+            }
+        } else if (body.path("prompt").isTextual()) {
+            chars += body.path("prompt").asText().length();
+        }
+        return Math.max(1, (int) Math.ceil(chars / 3.0));
+    }
+
+    private static int resolveMaxTokens(JsonNode body) {
+        int value = 512;
+        if (body.has("max_completion_tokens") && body.get("max_completion_tokens").isNumber()) {
+            value = body.get("max_completion_tokens").asInt();
+        } else if (body.has("max_tokens") && body.get("max_tokens").isNumber()) {
+            value = body.get("max_tokens").asInt();
+        }
+        return Math.max(1, Math.min(value, 32768));
+    }
+
     private record RequestContext(
             String path,
             String model,
@@ -587,19 +705,24 @@ public class InferenceProxyService {
             String requestId,
             boolean streaming,
             DataBufferFactory bufferFactory,
-            long startedNanos
+            long startedNanos,
+            AdmissionContext admission
     ) {
     }
 
     private final class AttemptState {
         private final String workerId;
-        private final String requestId;
+        private final AdmissionContext admission;
         private final AtomicBoolean released = new AtomicBoolean(false);
         private final AtomicBoolean outcome = new AtomicBoolean(false);
+        private final reactor.core.Disposable renewHandle;
 
-        private AttemptState(String workerId, String requestId) {
+        private AttemptState(String workerId, AdmissionContext admission) {
             this.workerId = workerId;
-            this.requestId = requestId;
+            this.admission = admission;
+            long periodMs = Math.max(1000L, properties.getReservation().getLeaseTtlMs() / 3);
+            this.renewHandle = Flux.interval(Duration.ofMillis(periodMs))
+                    .subscribe(tick -> reservationService.renew(admission, workerId));
         }
 
         boolean hasOutcome() {
@@ -608,7 +731,10 @@ public class InferenceProxyService {
 
         void releaseOnce() {
             if (released.compareAndSet(false, true)) {
-                reservationService.release(workerId, requestId);
+                if (renewHandle != null) {
+                    renewHandle.dispose();
+                }
+                reservationService.release(admission, workerId);
             }
         }
 
@@ -631,6 +757,14 @@ public class InferenceProxyService {
         boolean cancelOnce() {
             if (outcome.compareAndSet(false, true)) {
                 circuitBreakerService.recordCancel(workerId);
+                return true;
+            }
+            return false;
+        }
+
+        boolean neutralOnce() {
+            if (outcome.compareAndSet(false, true)) {
+                circuitBreakerService.recordNeutral(workerId);
                 return true;
             }
             return false;

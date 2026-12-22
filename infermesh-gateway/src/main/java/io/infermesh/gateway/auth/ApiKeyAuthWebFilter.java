@@ -64,6 +64,7 @@ public class ApiKeyAuthWebFilter implements WebFilter {
             exchange.getAttributes().put(RequestAttributes.API_KEY, presentedKey);
             exchange.getAttributes().put(RequestAttributes.TENANT, info.tenant());
             exchange.getAttributes().put(RequestAttributes.RPM, info.rpm());
+            exchange.getAttributes().put(RequestAttributes.POLICY, info);
 
             return rateLimitService.tryAcquire(info.tenant(), info.rpm())
                     .flatMap(result -> {

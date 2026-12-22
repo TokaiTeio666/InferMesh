@@ -6,8 +6,9 @@
 
 - 一个真实可启动的分布式推理平台：`infermesh-gateway` + `infermesh-control-plane` + `infermesh-mock-worker`（开发/测试）+ 真实 vLLM Worker。
 - 已在 RTX 4070 Laptop 8GB 上用 **vLLM 0.35.0 + Qwen2.5-0.5B-Instruct** 验证真实流式推理通过网关调度。
-- 单元测试 **24 项**全部通过；端到端验证脚本 **58 项检查全部通过**。
-- 经过两轮真实压测迭代：加入近等分公平轮转、过载有界容量等待、Mock TTFT 指标修正与 LLM-aware 权重调优。
+- 单元测试 **37 项**全部通过；端到端验证脚本 **68 项检查全部通过**。
+- **V2 分布式请求调度已落地**：请求优先级（P0–P3 + 租户策略）、Redis 全局优先等待队列（Leader Dispatcher / Aging / 租户轮转）、分层并发限制（租户/模型/Worker + 高优 headroom）、标签感知指标解析 + 实时 EWMA、MetricState 陈旧惩罚、L0–L3 降级阶梯与租约续租。
+- 经过多轮真实/模拟压测迭代：加入近等分公平轮转、有界容量等待、Mock TTFT 指标修正、LLM-aware 权重调优与 V2 队列/优先级/降级。
 - 内置管理 Dashboard、Redis 原子预占、LLM-aware 调度、故障转移、熔断、优雅下线与自动扩缩容。
 
 ## 快速开始
@@ -24,12 +25,15 @@
 # 3. 注册模型、部署 2 个副本并发起真实流式调用
 .\scripts\demo.ps1
 
-# 4. 完整端到端验证（58 项检查）
+# 4. 完整端到端验证（68 项检查）
 python .\scripts\verify_platform.py
 
 # 5. 多并发档位真实压测（持久连接、固定 Token 数、支持流式/非流式）
 python .\scripts\loadtest.py --model qwen-real --concurrencies 1,4,8,16,24 `
   --requests 24 --max-tokens 64 --include-usage --ignore-eos --label my-loadtest
+
+# 6. V2 优先级隔离场景（P3 饱和背景 + P0 探测）
+python .\scripts\v2_scenarios.py --model v2-bench --background 8 --duration 12
 ```
 
 启动后：
@@ -73,8 +77,13 @@ Compose 包含 Redis、PostgreSQL、控制面（容器内使用本地编排器�
 | --- | --- | --- |
 | OpenAI 兼容网关 | ✅ | `/v1/chat/completions`、`/v1/completions`、`/v1/models`；WebFlux 非阻塞 SSE 透传 |
 | 认证与多租户限流 | ✅ | API Key / Admin Key；Redis Lua 令牌桶 + 本地降级 |
-| 多实例负载均衡 | ✅ | Round Robin、Least Loaded、LLM-aware（Filter–Score–Pick），可运行时热切换；近等分候选轮转保证公平性 |
-| 过载准入控制 | ✅ | 合格 Worker 租约已满时最多等待 `capacity-wait-ms`（默认 3s）再返回 503，避免突发即拒绝 |
+| 多实例负载均衡 | ✅ | Round Robin、Least Loaded、LLM-aware（Filter–Score–Pick）；标签感知指标 + 实时 EWMA；陈旧/缺失指标惩罚；近等分轮转；可运行时热切换 |
+| 请求优先级 | ✅ V2 | P0–P3；租户 API Key 策略 + `X-InferMesh-Priority`（越权降级）；队列全局有效优先级 + Aging；P0/P1 headroom |
+| 动态请求队列 | ✅ V2 | Redis 每模型优先级 ZSET + 租户 ZSET + 过期索引；Leader CAS 选主 Dispatcher；lookahead + 租户轮转；取消/超时/过期清理 |
+| 分层并发限制 | ✅ V2 | 租户 → 模型 → Worker 租约单 Lua 原子获取；P0/P1 headroom；租约自动续租；Redis 不可用本地分层降级 |
+| 过载准入控制 | ✅ | 容量满时进入全局优先队列等待（默认 `queue.max-wait-ms=30s`）；队列满/超时返回 `queue_full` / `queue_timeout` |
+| 熔断与降级 | ✅ | 三态熔断器 + 4xx 中性结果；L0–L3 降级阶梯（L1 拒 P3，L2 拒 P2/P3，L3 仅 P0）+ 迟滞 + 手动覆盖 TTL |
+| GPU 显存/队列路由 | ✅ | vLLM `kv_cache_usage_perc`（GPU KV 显存压力）+ `num_requests_waiting`（队列长度）+ EWMA TTFT/TPOT 评分；DCGM 绝对显存可行性列为后续 |
 | LLM 感知指标 | ✅ | 直接抓取 vLLM/mock 的 `/metrics`：运行/等待请求、KV Cache、TTFT、TPOT |
 | Redis 原子并发预占 | ✅ | ZSET 租约 + requestId 幂等 + 逐请求 TTL + pending 计数 + 同网关选择锁 |
 | 熔断与健康隔离 | ✅ | CLOSED / OPEN / HALF_OPEN；按失败率与慢调用率统计 |
@@ -149,6 +158,14 @@ vLLM 0.35.0 + Qwen2.5-0.5B-Instruct，RTX 4070 Laptop 8GB，两个真实副本�
 - **容量等待 A/B（c=24）**：成功率 16/24（66.7%）→ **24/24（100%）**；持续 24 VU × 96 请求成功率 16/96（16.7%）→ **82/96（85.4%）**；代价是排队请求的 TTFT 尾延迟增加（可配置 `capacity-wait-ms` 权衡）。
 - **持续稳定性（c=16，240 请求）**：240/240 成功，11.776 req/s，753.66 tok/s，TTFT P50 73.82ms / P95 98.68ms / P99 106.46ms，Worker 分布 120/120，重试 0；网关内存 430.8MB → 434.3MB，结束后 Redis 租约清空、熔断均为 `CLOSED`。结果文件 `benchmarks/results/loadtest-20261222-023846.json`。
 
+### V2 分布式调度压测（2026-12-23）
+
+- **优先级隔离**（Mock，2×4 容量，P3 饱和 + P0 探测）：P0 20/20，TTFT 平均 125.07ms / P95 142.52ms；P3 62/62，TTFT 平均 574.42ms / P95 1714.34ms；队列按优先级正确插队。
+- **队列并发扫描**（容量 8）：c=8/16/32 均 32/32 成功；c=32 时请求吞吐 16.195 req/s、Worker 分布 16/16、0 重试；TTFT 随排队上升（P50 849.64ms）。
+- **持续稳定性**（c=32 超容量 4×，160 请求）：160/160 成功，18.446 req/s，295.14 tok/s，P50 TTFT 121.11ms/P95 7730.37ms（排队）；Worker 分布 80/80；网关内存 601.9MB → 569.3MB；结束后 Redis 租约/限制键清空、队列深度 0、降级 L0。
+- **真实 vLLM 轻量回归**（2 副本，c=1/4/8，32 tokens）：c=1/4/8 各档 16/16 成功，c=8 吞吐 335.65 tok/s、TTFT P50 75.88ms、Worker 分布 8/8。
+- 完整数据与 V2 故障记录见 [09 · 测试与性能实验](docs/09-testing.md) 9.11。
+
 ## 技术文档导航
 
 | 文档 | 内容 |
@@ -170,7 +187,7 @@ vLLM 0.35.0 + Qwen2.5-0.5B-Instruct，RTX 4070 Laptop 8GB，两个真实副本�
 | [15 · 配置参考](docs/15-configuration.md) | 所有配置项、默认值、环境变量、端口与凭据 |
 | [16 · 运维手册](docs/16-operations.md) | 部署形态、真实 vLLM 接入、监控指标/PromQL、故障排查、安全与升级 |
 | [17 · 架构决策记录（ADR）](docs/17-adr.md) | 关键技术取舍（WebFlux 网关、Redis ZSET 租约、本地编排、熔断/Autoscaler 等） |
-| [18 · V2 技术方案：分布式请求调度](docs/18-v2-distributed-scheduling.md) | 多实例负载均衡、请求优先级、动态队列、并发限制、故障剔除、熔断降级、GPU 显存/队列路由的技术方案与选型 |
+| [18 · V2 技术方案：分布式请求调度](docs/18-v2-distributed-scheduling.md) | 多实例负载均衡、请求优先级、动态队列、并发限制、故障剔除、熔断降级、GPU 显存/队列路由的技术方案与选型（实现状态见 18.9） |
 | [术语表](docs/glossary.md) | TTFT、TPOT、KV Cache、EPP 等术语 |
 
 ## 项目结构
@@ -210,3 +227,4 @@ InferMesh/
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 开发环境、代码约定、新增调度策略/接口/部署的检查清单与提交前验证。
 - [CHANGELOG.md](CHANGELOG.md) — 版本变更与已实现能力记录。
 - 文档入口：[README 文档导航](#技术文档导航) · [API 参考](docs/14-api-reference.md) · [配置参考](docs/15-configuration.md) · [运维手册](docs/16-operations.md) · [架构决策记录](docs/17-adr.md)。
+

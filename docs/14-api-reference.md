@@ -12,7 +12,7 @@
 | 网关认证 | `Authorization: Bearer <api-key>` 或 `X-Api-Key: <api-key>` |
 | 控制面认证 | `X-Admin-Key: <admin-key>` 或 `Authorization: Bearer <admin-key>` |
 | 网关内部诊断认证 | 同 Admin Key（`/internal/**`） |
-| 请求 ID | 客户端可传 `X-InferMesh-Request-Id` 或 `X-Request-Id`；未传则网关生成 `req-...`，响应头回传 |
+| 请求 ID | 网关为每个请求生成服务端内部 ID（`req-...`）用于租约/队列键与响应头；客户端 `X-InferMesh-Request-Id` / `X-Request-Id` 仅作为 `clientRequestId` 追踪，不参与协调键（避免复用 ID 互相覆盖） |
 | 时间格式 | 管理 API 中使用 epoch 毫秒（`*Millis` 字段） |
 
 ### 统一错误格式
@@ -44,7 +44,8 @@ OpenAI Chat Completions 兼容入口。网关只解析 `model` 与 `stream` 用�
 | --- | --- |
 | `Content-Type: application/json` | 必填 |
 | `Authorization: Bearer <api-key>` | 或使用 `X-Api-Key` |
-| `X-InferMesh-Request-Id` / `X-Request-Id` | 自定义请求 ID，用于日志与故障定位 |
+| `X-InferMesh-Request-Id` / `X-Request-Id` | 客户端请求追踪 ID（不用于租约/队列键） |
+| `X-InferMesh-Priority` | 可选，`0`–`3` 或别名 `critical/high/normal/low/bulk`；受 API Key 的 `allowed-priorities` 限制，越权按租户默认优先级处理 |
 
 **请求体字段**：
 
@@ -101,7 +102,7 @@ data: [DONE]
 | `Cache-Control: no-cache` | 仅流式响应 |
 | `X-Accel-Buffering: no` | 仅流式响应，提示反向代理关闭缓冲 |
 
-**过载排队行为**：当模型存在合格 Worker 但所有候选的并发租约都已满时，网关默认不立即拒绝，而是按 `capacity-retry-interval-ms`（50ms）重新调度，最多等待 `capacity-wait-ms`（3000ms）；等待期间不持有租约，超时后才返回 `503 no_available_worker`。没有合格 Worker（全部不健康、下线、被过滤）时仍立即返回 503。可通过配置 `infermesh.proxy.capacity-wait-ms=0` 关闭等待。
+**过载排队行为**：当模型存在合格 Worker 但所有候选的并发租约都已满时，V2 默认将请求放入 Redis 全局优先队列（优先级 + Aging + 租户轮转），在 `infermesh.queue.max-wait-ms`（默认 30000ms）内等待容量释放；队列满返回 `503 queue_full`，超时返回 `503 queue_timeout`。关闭 `infermesh.queue.enabled` 时回退到 `capacity-wait-ms`（默认 3000ms）轮询重试后返回 `503 no_available_worker`。没有合格 Worker（全部不健康、下线、被过滤）时仍立即返回 503。降级期间被拒绝的请求返回 `503 degraded_l1` / `degraded_l2` / `degraded_l3`。
 
 **流式中断语义**：如果上游在已经输出 Token 后失败，网关**不会**透明切换到其他 Worker，而是在已输出的帧之后追加：
 
@@ -130,7 +131,9 @@ curl -N http://localhost:18080/v1/chat/completions \
 | 404 | `model_not_found` | `model` 不在 Worker Registry 中 |
 | 429 | `rate_limit_exceeded` | 超出当前租户的令牌桶额度 |
 | 502 | `upstream_error` / `upstream_unreachable` | Worker 返回 5xx/429/408 或无法连接，且重试耗尽 |
-| 503 | `no_available_worker` / `no_workers` / `circuit_open` | 无合格 Worker、尚未注册任何 Worker、候选均被熔断，或合格 Worker 的并发租约等待 `proxy.capacity-wait-ms` 后仍满 |
+| 503 | `no_available_worker` / `no_workers` / `circuit_open` | 无合格 Worker、尚未注册任何 Worker、候选均被熔断，或容量等待/队列等待超时 |
+| 503 | `queue_full` / `queue_timeout` / `queue_expired` / `queue_cancelled` | 队列容量满、排队超时、queued meta 过期或客户端取消 |
+| 503 | `degraded_l1` / `degraded_l2` / `degraded_l3` | 服务降级策略拒绝当前优先级（L1 拒 P3；L2 拒 P2/P3；L3 仅允许 P0） |
 | 504 | `upstream_timeout` / `first_token_timeout` | 连接/首 Token 超时且重试耗尽 |
 
 ### `POST /v1/completions`
@@ -220,6 +223,8 @@ OpenAI Completions 兼容入口，转发到 Worker 的 `/v1/completions`。认�
         "metricsAgeMillis": 849
       },
       "metricsAvailable": true,
+      "metricState": "OK",
+      "ewmaTtftMs": 58,
       "circuitState": "CLOSED",
       "circuitFailures": 0,
       "circuitSlowCalls": 0,
@@ -242,7 +247,7 @@ OpenAI Completions 兼容入口，转发到 Worker 的 `/v1/completions`。认�
   "weights": {"waiting": 0.20, "running": 0.15, "kvCache": 0.20, "ttft": 0.45},
   "maxKvCacheUsage": 0.95,
   "ttftTargetSeconds": 2.0,
-  "maxPickAttempts": 3,
+  "maxPickAttempts": 0,
   "models": ["qwen-7b"]
 }
 ```
@@ -271,6 +276,29 @@ curl -X POST 'http://localhost:18080/internal/circuit/reset?workerId=dep-a25d26f
   -H 'X-Admin-Key: infermesh-admin-key'
 # {"workerId":"dep-a25d26f9-w0","circuitState":"CLOSED"}
 ```
+
+#### `GET /internal/degradation`
+
+返回当前降级级别（L0–L3）、原因、迟滞计数、手动覆盖状态、队列深度与平均 EWMA TTFT。
+
+```bash
+curl -s http://localhost:18080/internal/degradation -H 'X-Admin-Key: infermesh-admin-key'
+# {"level":"L0","code":"degraded_l0","lastReason":"normal","enterStreak":0,"exitStreak":0,
+#  "manualOverride":false,"manualLevel":null,"manualUntilMillis":0,"queueDepth":0,"avgEwmaTtftMs":58}
+```
+
+#### `POST /internal/degradation/override`
+
+手动设置降级级别（`level` 0–3，`ttlMs` 到期自动恢复；支持 query 或 JSON body）：
+
+```bash
+curl -X POST 'http://localhost:18080/internal/degradation/override?level=2&ttlMs=60000' \
+  -H 'X-Admin-Key: infermesh-admin-key' -H 'Content-Type: application/json' -d '{"level":2,"ttlMs":60000}'
+```
+
+#### `POST /internal/degradation/clear`
+
+清除手动覆盖，回到自动评估级别。
 
 #### 健康检查与指标
 

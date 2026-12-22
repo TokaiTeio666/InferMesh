@@ -97,9 +97,11 @@ class Platform:
         status, h, raw = http(method, self.gw + path, body=body, headers=headers, timeout=timeout)
         return status, h, json_body(raw)
 
-    def chat(self, payload, api_key=None, stream=False, timeout=60):
+    def chat(self, payload, api_key=None, stream=False, timeout=60, priority=None):
         headers = {"Content-Type": "application/json",
                    "Authorization": "Bearer " + (api_key or self.api_key)}
+        if priority is not None:
+            headers["X-InferMesh-Priority"] = str(priority)
         url = self.gw + "/v1/chat/completions"
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
                                      headers=headers, method="POST")
@@ -471,6 +473,55 @@ def main():
              str(cap_statuses))
         c.ok(all(x["frames"] and x["frames"][-1] == "data: [DONE]" for x in cap_results),
              "queued streaming requests complete cleanly with [DONE]")
+
+        print("== 12c. Degradation override rejects low priority only ==")
+        status, _, override = p.gateway_admin(
+            "POST", "/internal/degradation/override?level=2&ttlMs=8000",
+            {"level": 2, "ttlMs": 8000})
+        c.eq(status, 200, "manual degradation override is accepted")
+        c.eq(override.get("level"), "L2", "degradation level is L2")
+        low_pri = p.chat({"model": model, "max_tokens": 2,
+                          "messages": [{"role": "user", "content": "degradation p2"}]},
+                         priority=2)
+        c.eq(low_pri["status"], 503, "P2 request is rejected during L2")
+        c.eq(low_pri.get("body", {}).get("error", {}).get("code"), "degraded_l2",
+             "degradation rejection exposes degraded_l2 code")
+        normal_pri = p.chat({"model": model, "max_tokens": 2,
+                             "messages": [{"role": "user", "content": "degradation p1"}]},
+                            priority=1)
+        c.eq(normal_pri["status"], 200, "P1 request still succeeds during L2")
+        status, _, cleared = p.gateway_admin("POST", "/internal/degradation/clear")
+        c.eq(status, 200, "degradation override can be cleared")
+        after_clear = p.chat({"model": model, "max_tokens": 2,
+                              "messages": [{"role": "user", "content": "degradation p2 after"}]},
+                             priority=2)
+        c.eq(after_clear["status"], 200, "P2 request succeeds after clearing override")
+
+        print("== 12d. Priority queue admits P0 before P3 ==")
+        def hold_request(i):
+            return p.chat({"model": model, "stream": True, "max_tokens": 20 + i * 15,
+                           "messages": [{"role": "user", "content": f"hold {i}"}]},
+                          stream=True, timeout=30)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            holds = [ex.submit(hold_request, i) for i in range(8)]
+            time.sleep(0.15)
+            low_future = ex.submit(
+                p.chat, {"model": model, "stream": True, "max_tokens": 2,
+                         "messages": [{"role": "user", "content": "queued low priority"}]},
+                None, True, 30, 3)
+            time.sleep(0.08)
+            high_future = ex.submit(
+                p.chat, {"model": model, "stream": True, "max_tokens": 2,
+                         "messages": [{"role": "user", "content": "queued high priority"}]},
+                None, True, 30, 0)
+            high_res = high_future.result()
+            low_res = low_future.result()
+            hold_results = [h.result() for h in holds]
+        c.ok(all(x["status"] == 200 for x in hold_results), "capacity holders all succeed")
+        c.ok(low_res["status"] == 200 and high_res["status"] == 200, "both queued requests succeed")
+        c.ok(high_res["elapsed"] < low_res["elapsed"],
+             "P0 queued request completes before P3",
+             f"P0={high_res['elapsed']:.3f}s P3={low_res['elapsed']:.3f}s")
 
         print("== 13. Delete model cleanup ==")
         status, _, body = p.admin("DELETE", f"/admin/models/{model}")

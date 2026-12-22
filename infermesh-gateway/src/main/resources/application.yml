@@ -39,9 +39,42 @@ infermesh:
       - key: ${INFERMESH_API_KEY:infermesh-local-key}
         tenant: demo
         rpm: 600
+        max-inflight: 16
+        default-priority: 1
+        allowed-priorities: [0, 1, 2, 3]
       - key: infermesh-burst-key
         tenant: burst-test
         rpm: 20
+        max-inflight: 4
+        default-priority: 1
+        allowed-priorities: [0, 1]
+  limits:
+    enabled: true
+    tenant:
+      default-max-inflight: 16
+    model:
+      default-max-inflight: 32
+    worker:
+      headroom-ratio: 0.10
+  queue:
+    enabled: true
+    model-max-depth: 1000
+    tenant-max-depth: 200
+    max-wait-ms: 30000
+    dispatch-interval-ms: 25
+    dispatch-batch-size: 16
+    lookahead: 8
+    poll-interval-ms: 50
+    leader-ttl-ms: 1000
+    aging-step-ms: 6000
+    max-aging-steps: 2
+  degradation:
+    enabled: true
+    evaluation-interval-ms: 5000
+    enter-windows: 2
+    exit-windows: 4
+    queue-depth-threshold: 500
+    ttft-slo-ms: 1500
   redis:
     enabled: ${INFERMESH_REDIS_ENABLED:true}
     key-prefix: "infermesh:"
@@ -60,12 +93,14 @@ infermesh:
     ttft-weight: 0.45
     max-kv-cache-usage: 0.95
     ttft-target-seconds: 2.0
-    max-pick-attempts: 3
+    max-pick-attempts: 0            # <=0: try every eligible candidate
     tie-break-epsilon: ${INFERMESH_SCHEDULER_TIE_EPSILON:0.01}
   metrics:
     scrape-interval-ms: 2000
     stale-after-ms: 10000
     scrape-timeout-ms: 1500
+    ewma-alpha: 0.2
+    stale-penalty: 0.5              # score penalty for MISSING/STALE metrics
   reservation:
     enabled: true
     default-max-concurrency: 16

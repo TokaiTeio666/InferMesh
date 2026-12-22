@@ -2,6 +2,34 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/)；版本仍处于早期开发阶段。
 
+## [V2] — 分布式请求调度实现（2026-12-23）
+
+### Added
+
+- 请求优先级：P0–P3、租户策略（`max-inflight` / `default-priority` / `allowed-priorities`）、`X-InferMesh-Priority`（支持别名与越权回退）、`AdmissionContext` 贯穿调度/租约/代理。
+- 全局动态等待队列（Redis，单主）：每模型优先级 ZSET + 租户 ZSET + expiry 索引 + meta；Leader CAS 选主 Dispatcher；Aging 防饥饿（不授 headroom）；受控 lookahead + 租户轮转；队列满/超时/取消/过期清理；队列指标。
+- 分层并发限制：租户 → 模型 → Worker 租约在一个 Lua 中原子获取；P0/P1 headroom；租约周期续租；本地分层回退；`InflightInspector` 保持兼容 V1 Worker 租约键。
+- L0–L3 降级阶梯（L1 拒 P3、L2 拒 P2/P3、L3 仅 P0）、迟滞、手动覆盖 TTL、`GET /internal/degradation`、`POST /internal/degradation/override`、`POST /internal/degradation/clear`、`degraded_l*` 错误码与指标。
+- 标签感知 Prometheus 解析、MetricState（OK/MISSING/PARSE_ERROR）、原始 `_sum/_count` 保留；`WorkerEwmaTracker` 直方图增量 EWMA（处理重启/零样本）；共享 EWMA Hash 尽力写入。
+- 陈旧/缺失指标惩罚；候选耗尽语义修复（`max-pick-attempts<=0` 遍历全部候选）。
+- 非重试 4xx 熔断中性结果；`X-InferMesh-Priority` + 服务端内部 ULID 风格 requestId（客户端 ID 仅追踪）。
+- `scripts/v2_scenarios.py`（优先级隔离场景）；`verify_platform.py` 新增降级/优先级队列检查（58 → 68 项）；gateway 单测增至 27 项（总 37 项）。
+
+### Changed
+
+- 默认 `scheduler.max-pick-attempts` 由 3 改为 0（尝试全部合格候选）。
+- 新增 `limits` / `queue` / `degradation` 配置组与 `metrics.ewma-alpha` / `metrics.stale-penalty`。
+- 队列开启时容量等待升级为分布式优先队列；队列关闭自动回退 `proxy.capacity-wait-ms`。
+
+### Testing / Performance（2026-12-23，详见 docs/09-testing.md 9.11）
+
+- 单测 37 项全部通过；端到端 68 项全部通过。
+- 优先级隔离（Mock 2×4 容量，12s）：P0 20/20，TTFT 平均 125.07ms / P95 142.52ms；P3 62/62，平均 574.42ms / P95 1714.34ms。
+- 队列并发扫描（容量 8）：c=8/16/32 均 32/32 成功；c=32 仍 16.195 req/s、Worker 分布 16/16、0 重试。
+- 持续稳定性（c=32 超容量 4×，160 请求）：160/160 成功，18.446 req/s，295.14 tok/s，P50 TTFT 121.11ms / P95 7.73s（排队）；分布 80/80；网关内存 601.9→569.3MB；结束后 Redis 租约/限制键清空、队列深度 0、降级 L0。
+- 真实 vLLM 两副本轻量回归 c=1/4/8 × 16 请求（32 tokens）：各档 16/16 成功，c=8 吞吐 335.65 tok/s、TTFT P50 75.88ms、分布 8/8。
+- 环境记录：16 并发长请求使共享 8GB GPU 上两 vLLM EngineCore 出现 CUDA unknown error；平台正确检测 UNHEALTHY/降级，重启 Docker/WSL GPU 后恢复。
+
 ## [Unreleased] — 第二轮压测与迭代改进（2026-12-22）
 
 ### Added
